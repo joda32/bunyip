@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"bunyip/internal/bundle"
 )
 
 const fixture = "../../testdata/fixtures/synthetic.json"
@@ -800,5 +803,68 @@ func TestIngestHTTPX(t *testing.T) {
 		if !strings.Contains(r.stdout, want) {
 			t.Errorf("missing %q in:\n%s", want, r.stdout)
 		}
+	}
+}
+
+func TestInfoJSON(t *testing.T) {
+	db := initDB(t)
+	r := cli("--db", db, "info", "--format", "json")
+	if r.code != exitOK {
+		t.Fatalf("info json: exit %d %s", r.code, r.stderr)
+	}
+	var got InfoJSON
+	if err := json.Unmarshal([]byte(r.stdout), &got); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, r.stdout)
+	}
+	if got.SchemaVersion != "13" || !got.Synthetic || got.CVEs != 13 || got.CVEsWithoutCPE != 1 ||
+		got.DataAgeDays == nil || got.AgeFrom != "created_at" || got.Metadata["dataset"] == "" {
+		t.Errorf("info json: %+v", got)
+	}
+	if r := cli("--db", db, "info", "--format", "xml"); r.code != exitUsage {
+		t.Errorf("bad format: exit %d", r.code)
+	}
+}
+
+// pull --pubkey: a signed bundle from that key installs; an unsigned one, or one
+// signed by another key, is refused. Without --pubkey an unsigned bundle installs.
+func TestPullOptionsRequireSignatureWithKey(t *testing.T) {
+	src := initDB(t)
+	dir := t.TempDir()
+	key, pub := filepath.Join(dir, "k"), filepath.Join(dir, "k.pub")
+	other, otherPub := filepath.Join(dir, "o"), filepath.Join(dir, "o.pub")
+	for _, kp := range [][2]string{{key, pub}, {other, otherPub}} {
+		if r := cli("bundle", "keygen", "--key", kp[0], "--pub", kp[1]); r.code != exitOK {
+			t.Fatal(r.stderr)
+		}
+	}
+	signed, unsigned := filepath.Join(dir, "s.tar.gz"), filepath.Join(dir, "u.tar.gz")
+	if r := cli("--db", src, "bundle", "create", "--key", key, "--out", signed); r.code != exitOK {
+		t.Fatal(r.stderr)
+	}
+	if r := cli("--db", src, "bundle", "create", "--out", unsigned); r.code != exitOK {
+		t.Fatal(r.stderr)
+	}
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		file, pub string
+		ok        bool
+	}{
+		"signed, right key":  {signed, pub, true},
+		"signed, other key":  {signed, otherPub, false},
+		"unsigned, with key": {unsigned, pub, false},
+		"unsigned, no key":   {unsigned, "", true},
+		"signed, no key":     {signed, "", true},
+	} {
+		opts, err := pullOptions(tc.pub, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = bundle.Import(ctx, tc.file, filepath.Join(t.TempDir(), "db.sqlite"), opts)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: ok=%v, err=%v", name, tc.ok, err)
+		}
+	}
+	if _, err := pullOptions(filepath.Join(dir, "missing.pub"), false); err == nil {
+		t.Error("a missing key file must fail before downloading")
 	}
 }

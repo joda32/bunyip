@@ -16,3 +16,4 @@ data/http_tech.json
 
 # release artifacts
 /dist/
+*.key

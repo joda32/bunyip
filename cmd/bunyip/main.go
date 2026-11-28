@@ -54,11 +54,13 @@ Commands:
                                          (ubuntu, debian, redhat, rocky, almalinux, centos)
   nmap FILE [--format text|json]         assess services in Nmap XML output (-oX); FILE "-" = stdin
   nse --request FILE                     answer a request from nse/bunyip.nse (JSON in, JSON out)
-  info                                   show database provenance and age
+  info [--format text|json]              show database provenance and age
   update                                 fetch all sources and (re)build --db (auto-runs on first
                                          query when --db is the default and no database exists yet)
-  pull [--url URL] [--allow-downgrade]   download the latest prebuilt database from GitHub and
-                                         install it as --db (the quickest way to stay current)
+  pull [--url URL] [--pubkey FILE] [--allow-downgrade]
+                                         download the latest prebuilt database from GitHub and
+                                         install it as --db (the quickest way to stay current);
+                                         --pubkey requires a valid signature from that key
   build (--cache DIR | --offline-from DIR) --out FILE
                                          build a database from fetched/cached sources (see --help)
   db init [--fixture FILE] [--force]     create a new database (optionally loading a fixture)
@@ -649,7 +651,13 @@ func cmdPull(ctx context.Context, g *globals, args []string, stdout, stderr io.W
 	g.register(fs)
 	rawURL := fs.String("url", release.DefaultBundleURL, "bundle download URL (HTTPS)")
 	allowDowngrade := fs.Bool("allow-downgrade", false, "install a database older than the installed one")
+	pub := fs.String("pubkey", "", "trusted public key: require a valid signature from it")
 	if err := parseSub(fs, args); err != nil {
+		return err
+	}
+	// Load the key before downloading a few hundred megabytes.
+	opts, err := pullOptions(*pub, *allowDowngrade)
+	if err != nil {
 		return err
 	}
 	dir := filepath.Dir(g.db)
@@ -665,9 +673,9 @@ func cmdPull(ctx context.Context, g *globals, args []string, stdout, stderr io.W
 	if err := release.Download(ctx, *rawURL, tmpPath, log); err != nil {
 		return err
 	}
-	// The published bundles are unsigned (integrity is the manifest SHA-256 over
-	// HTTPS); rollback protection still blocks installing an older database.
-	opts := bundle.Options{AllowUnsigned: true, AllowDowngrade: *allowDowngrade}
+	// With --pubkey the bundle must carry a valid signature from that key, which
+	// proves where it came from. Without it, integrity is the manifest SHA-256
+	// over HTTPS only. Rollback protection blocks an older database either way.
 	res, err := bundle.Import(ctx, tmpPath, g.db, opts)
 	if err != nil {
 		return err
@@ -682,6 +690,21 @@ func cmdPull(ctx context.Context, g *globals, args []string, stdout, stderr io.W
 	}
 	writeManifest(stdout, res.Manifest)
 	return nil
+}
+
+// pullOptions: with a public key the pulled bundle must carry a valid signature
+// from it; without one an unsigned bundle is accepted (SHA-256 over HTTPS only).
+func pullOptions(pubPath string, allowDowngrade bool) (bundle.Options, error) {
+	opts := bundle.Options{AllowUnsigned: true, AllowDowngrade: allowDowngrade}
+	if pubPath == "" {
+		return opts, nil
+	}
+	key, err := bundle.LoadPublicKey(pubPath)
+	if err != nil {
+		return opts, err
+	}
+	opts.PublicKey, opts.AllowUnsigned = key, false
+	return opts, nil
 }
 
 // resolveBundle returns a local path to the bundle named by pathOrURL. When it
@@ -752,8 +775,12 @@ func databaseInfo(ctx context.Context, s *database.Store) (output.DatabaseInfo, 
 func cmdInfo(ctx context.Context, g *globals, args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("info", stderr)
 	g.register(fs)
+	format := fs.String("format", "text", "output format: text or json")
 	if err := parseSub(fs, args); err != nil {
 		return err
+	}
+	if *format != "text" && *format != "json" {
+		return usageError{fmt.Sprintf("info: unknown --format %q (text, json)", *format)}
 	}
 	store, err := g.openStore(ctx, stderr)
 	if err != nil {
@@ -763,6 +790,9 @@ func cmdInfo(ctx context.Context, g *globals, args []string, stdout, stderr io.W
 	m, err := store.Metadata(ctx)
 	if err != nil {
 		return err
+	}
+	if *format == "json" {
+		return writeInfoJSON(ctx, store, m, stdout)
 	}
 
 	fmt.Fprintf(stdout, "Database:          %s\n", store.Path)
@@ -794,6 +824,55 @@ func cmdInfo(ctx context.Context, g *globals, args []string, stdout, stderr io.W
 		fmt.Fprintln(stdout, "WARNING: this database contains SYNTHETIC test data, not real vulnerability information.")
 	}
 	return reportCoverage(ctx, store, stdout)
+}
+
+// InfoJSON is `info --format json`: database provenance for tools that stamp
+// their results with the data they came from (for example, which NVD, KEV and
+// EPSS snapshot a candidate was found in). Metadata holds every key verbatim.
+type InfoJSON struct {
+	Path            string            `json:"path"`
+	SchemaVersion   string            `json:"schema_version"`
+	DatabaseVersion string            `json:"database_version"`
+	CreatedAt       string            `json:"created_at"`
+	NVDLastModified string            `json:"nvd_last_modified,omitempty"`
+	AgeFrom         string            `json:"age_from"`      // the timestamp the age is measured from
+	DataAgeDays     *int              `json:"data_age_days"` // null when that timestamp cannot be parsed
+	Stale           bool              `json:"stale"`         // older than the staleness limit
+	Synthetic       bool              `json:"synthetic"`     // test data, not real vulnerability information
+	CVEs            int64             `json:"cves"`
+	CVEsWithoutCPE  int64             `json:"cves_without_cpe_data"` // can never match a query
+	Metadata        map[string]string `json:"metadata"`
+}
+
+func writeInfoJSON(ctx context.Context, store *database.Store, m map[string]string, w io.Writer) error {
+	out := InfoJSON{
+		Path: store.Path, SchemaVersion: m["schema_version"], DatabaseVersion: m["database_version"],
+		CreatedAt: m["created_at"], NVDLastModified: m["nvd_last_modified"],
+		Synthetic: strings.Contains(m["dataset"], "synthetic"), Metadata: m,
+	}
+	key, limit := "created_at", staleAfterCreated
+	if m["nvd_last_modified"] != "" {
+		key, limit = "nvd_last_modified", staleAfterSource
+	}
+	out.AgeFrom = key
+	if t, err := time.Parse(time.RFC3339, m[key]); err == nil {
+		age := time.Since(t)
+		days := int(age.Hours() / 24)
+		out.DataAgeDays, out.Stale = &days, age > limit
+	}
+	st, err := store.Stats(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range st.Tables {
+		if t.Table == "cves" {
+			out.CVEs = t.Rows
+		}
+	}
+	out.CVEsWithoutCPE = st.CVEsWithoutConfigurations
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
 }
 
 // reportAge prints how old the data is and warns when it is stale. The NVD

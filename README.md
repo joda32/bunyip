@@ -188,6 +188,17 @@ atomically — keeping the previous one as `<db>.previous`. If it is already
 current, it does nothing. Point it elsewhere (e.g. an internal mirror) with
 `--url URL`; the same URL form works for `bunyip bundle import <https URL>`.
 
+To also check **where** the bundle came from, pin the project's public key once
+(from this repository, [`keys/bunyip-db.pub`](keys/bunyip-db.pub), not from the
+release) and pass it: `pull` then refuses a bundle that is unsigned or signed by
+any other key. The daily build signs the bundle when the repository's
+`BUNYIP_SIGNING_KEY` secret is set.
+
+```bash
+bunyip pull --pubkey /etc/bunyip/bunyip-db.pub
+bunyip info --format json         # provenance as JSON: schema, NVD/KEV/EPSS dates, data age
+```
+
 > The published database is rebuilt daily by [`.github/workflows/build-db.yml`](.github/workflows/build-db.yml)
 > and can be regenerated at any time. If you need to pin or reproduce a specific
 > build, or run fully offline, build it yourself as below.

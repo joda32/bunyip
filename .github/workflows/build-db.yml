@@ -121,8 +121,30 @@ jobs:
           gh release upload feed-cache nvd-feed-cache.tar --clobber
           rm -f nvd-feed-cache.tar
 
+      # Sign the bundle when the BUNYIP_SIGNING_KEY secret holds the Ed25519
+      # private key (PEM from `bunyip bundle keygen`). Consumers that pinned the
+      # public key (keys/bunyip-db.pub) then run `bunyip pull --pubkey ...` and
+      # get authenticity, not just the SHA-256 integrity HTTPS gives. Without the
+      # secret the bundle is published unsigned, as before. A key that is set but
+      # does not match the committed public key fails the build rather than
+      # publishing bundles nobody can verify.
       - name: Package the database as a bundle
-        run: ./bunyip --db bunyip.sqlite bundle create --out bunyip-db.tar.gz
+        env:
+          SIGNING_KEY: ${{ secrets.BUNYIP_SIGNING_KEY }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            umask 077
+            printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/signing.key"
+            ./bunyip --db bunyip.sqlite bundle create --key "$RUNNER_TEMP/signing.key" --out bunyip-db.tar.gz
+            rm -f "$RUNNER_TEMP/signing.key"
+            if [ -f keys/bunyip-db.pub ]; then
+              ./bunyip bundle verify bunyip-db.tar.gz --pubkey keys/bunyip-db.pub
+              cp keys/bunyip-db.pub bunyip-db.pub
+            fi
+          else
+            echo "::warning::BUNYIP_SIGNING_KEY is not set; publishing an unsigned bundle"
+            ./bunyip --db bunyip.sqlite bundle create --out bunyip-db.tar.gz
+          fi
 
       - name: Checksums and release notes
         run: |
@@ -155,4 +177,7 @@ jobs:
           else
             gh release edit db-latest --notes-file notes.md --latest=false
             gh release upload db-latest bunyip-db.tar.gz SHA256SUMS --clobber
+            # The public key travels with the release for convenience only; pin
+            # the copy from the repository, not this asset.
+            if [ -f bunyip-db.pub ]; then gh release upload db-latest bunyip-db.pub --clobber; fi
           fi
