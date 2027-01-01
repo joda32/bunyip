@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -49,14 +50,18 @@ Usage:
   bunyip [--db PATH] [--debug] <command> [options]
 
 Commands:
-  query (--cpe CPE | --product NAME [--vendor V] [--version VER]) [--format text|json]
-        [--distro NAME [--package-version VER]]  find candidate CVEs for a CPE or product/version
+  query (--cpe CPE | --product NAME [--vendor V] [--version VER] |
+         --ecosystem ECO --package PKG [--version VER] | --batch) [--format text|json]
+        [--distro NAME [--package-version VER]]  find candidate CVEs for a CPE, product, or package
                                          (distros: ubuntu, debian, redhat, rocky, almalinux, centos)
+                                         (ecosystems: npm, pypi, packagist, go, maven)
+  resolve NAME [--vendor V] [--format text|json]
+                                         resolve a product/technology name to canonical CPEs
   cve CVE-ID [CVE-ID...] [--format text|json] [--with-products]
-                                         look up offline CVE details, KEV, EPSS and exploit intel
+                                         look up offline CVE details, KEV, EPSS, triage & exploits
   nmap FILE [--format text|json]         assess services in Nmap XML output (-oX); FILE "-" = stdin
-  ingest --from httpx|webanalyze FILE [--format text|json]
-                                         assess web technologies from httpx (-td -json) or webanalyze
+  ingest --from httpx|webanalyze|nuclei|packages|sbom FILE [--format text|json]
+                                         assess web tech, Nuclei JSONL, or package manifests/SBOMs
   nse --request FILE                     answer a request from nse/bunyip.nse (JSON in, JSON out)
   info [--format text|json]              show database provenance and age
   update                                 fetch all sources and (re)build --db (auto-runs on first
@@ -180,7 +185,9 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	var err error
 	switch rest[0] {
 	case "query":
-		err = cmdQuery(ctx, g, rest[1:], stdout, stderr)
+		err = cmdQuery(ctx, g, rest[1:], stdin, stdout, stderr)
+	case "resolve":
+		err = cmdResolve(ctx, g, rest[1:], stdout, stderr)
 	case "cve":
 		err = cmdCVE(ctx, g, rest[1:], stdout, stderr)
 	case "nmap":
@@ -253,13 +260,16 @@ func parseSub(fs *flag.FlagSet, args []string) error {
 	return nil
 }
 
-func cmdQuery(ctx context.Context, g *globals, args []string, stdout, stderr io.Writer) error {
+func cmdQuery(ctx context.Context, g *globals, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := newFlagSet("query", stderr)
 	g.register(fs)
 	cpeArg := fs.String("cpe", "", "CPE 2.3 formatted string or CPE 2.2 URI")
 	productArg := fs.String("product", "", "product name (e.g. 'SAP NetWeaver', 'WordPress', or 'vendor:product')")
 	vendorArg := fs.String("vendor", "", "optional vendor name when using --product")
-	versionArg := fs.String("version", "", "optional product version when using --product")
+	versionArg := fs.String("version", "", "optional product or package version")
+	ecoArg := fs.String("ecosystem", "", "package ecosystem (npm, pypi, packagist, go, maven)")
+	pkgArg := fs.String("package", "", "package name within --ecosystem")
+	batchArg := fs.Bool("batch", false, "read JSONL query requests from stdin and emit one JSON result per line")
 	formatArg := fs.String("format", "text", "output format: text or json")
 	distroArg := fs.String("distro", "", "distribution the software was installed from (ubuntu, debian, redhat, rocky, almalinux, centos)")
 	pkgVerArg := fs.String("package-version", "", "installed distribution package version, e.g. 1:9.6p1-3ubuntu13.18")
@@ -272,11 +282,24 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	}
 	hasCPE := strings.TrimSpace(*cpeArg) != ""
 	hasProduct := strings.TrimSpace(*productArg) != ""
-	if hasCPE == hasProduct {
-		return usageError{"query: give exactly one of --cpe or --product"}
+	hasPkg := strings.TrimSpace(*ecoArg) != "" || strings.TrimSpace(*pkgArg) != ""
+	modes := 0
+	for _, b := range []bool{hasCPE, hasProduct, hasPkg, *batchArg} {
+		if b {
+			modes++
+		}
 	}
-	if !hasProduct && (strings.TrimSpace(*vendorArg) != "" || strings.TrimSpace(*versionArg) != "") {
-		return usageError{"query: --vendor and --version require --product"}
+	if modes != 1 {
+		return usageError{"query: give exactly one of --cpe, --product, --ecosystem/--package, or --batch"}
+	}
+	if hasPkg && (strings.TrimSpace(*ecoArg) == "" || strings.TrimSpace(*pkgArg) == "") {
+		return usageError{"query: --ecosystem and --package must be given together"}
+	}
+	if !hasProduct && strings.TrimSpace(*vendorArg) != "" {
+		return usageError{"query: --vendor requires --product"}
+	}
+	if hasCPE && strings.TrimSpace(*versionArg) != "" {
+		return usageError{"query: --version requires --product or --package"}
 	}
 	din, err := distroInput(*distroArg, *pkgVerArg)
 	if err != nil {
@@ -289,11 +312,29 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	}
 	defer store.Close()
 
-	start := time.Now()
 	engine, err := matcher.New(ctx, store)
 	if err != nil {
 		return err
 	}
+	if *batchArg {
+		return runBatchQuery(ctx, engine, stdin, stdout)
+	}
+	if hasPkg {
+		res, err := engine.QueryPackage(ctx, *ecoArg, *pkgArg, *versionArg)
+		if err != nil {
+			return err
+		}
+		if format == output.JSON {
+			info, err := databaseInfo(ctx, store)
+			if err != nil {
+				return err
+			}
+			return output.WritePackageJSON(stdout, res, info)
+		}
+		return output.WritePackageText(stdout, res)
+	}
+
+	start := time.Now()
 	var res *matcher.Result
 	if hasCPE {
 		res, err = engine.QueryCPE(ctx, *cpeArg, din)
@@ -317,6 +358,136 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdout, stderr io.
 		return output.WriteJSON(stdout, res, info, g.debug)
 	}
 	return output.WriteText(stdout, res)
+}
+
+type batchRequest struct {
+	ID             string `json:"id,omitempty"`
+	CPE            string `json:"cpe,omitempty"`
+	Product        string `json:"product,omitempty"`
+	Vendor         string `json:"vendor,omitempty"`
+	Version        string `json:"version,omitempty"`
+	Distro         string `json:"distro,omitempty"`
+	PackageVersion string `json:"package_version,omitempty"`
+	Ecosystem      string `json:"ecosystem,omitempty"`
+	Package        string `json:"package,omitempty"`
+	CVE            string `json:"cve,omitempty"`
+}
+
+type batchResponse struct {
+	ID      string                 `json:"id,omitempty"`
+	Result  *matcher.Result        `json:"result,omitempty"`
+	Package *matcher.PackageResult `json:"package,omitempty"`
+	CVE     *matcher.CVERecord     `json:"cve,omitempty"`
+	Error   string                 `json:"error,omitempty"`
+}
+
+func runBatchQuery(ctx context.Context, engine *matcher.Engine, stdin io.Reader, stdout io.Writer) error {
+	sc := bufio.NewScanner(stdin)
+	sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var req batchRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			_ = enc.Encode(batchResponse{Error: fmt.Sprintf("invalid json: %v", err)})
+			continue
+		}
+		resp := batchResponse{ID: req.ID}
+		switch {
+		case req.CVE != "":
+			recs, err := engine.LookupCVEs(ctx, []string{req.CVE}, false)
+			if err != nil {
+				resp.Error = err.Error()
+			} else if len(recs) > 0 {
+				resp.CVE = &recs[0]
+			}
+		case req.Ecosystem != "" && req.Package != "":
+			r, err := engine.QueryPackage(ctx, req.Ecosystem, req.Package, req.Version)
+			if err != nil {
+				resp.Error = err.Error()
+			} else {
+				resp.Package = r
+			}
+		case req.CPE != "":
+			din, err := distroInput(req.Distro, req.PackageVersion)
+			if err != nil {
+				resp.Error = err.Error()
+			} else if r, err := engine.QueryCPE(ctx, req.CPE, din); err != nil {
+				resp.Error = err.Error()
+			} else {
+				resp.Result = r
+			}
+		case req.Product != "":
+			din, err := distroInput(req.Distro, req.PackageVersion)
+			if err != nil {
+				resp.Error = err.Error()
+			} else if r, err := engine.QueryProduct(ctx, req.Product, req.Vendor, req.Version, din); err != nil {
+				resp.Error = err.Error()
+			} else {
+				resp.Result = r
+			}
+		default:
+			resp.Error = "request must set one of cpe, product, ecosystem+package, or cve"
+		}
+		if err := enc.Encode(resp); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
+}
+
+func cmdResolve(ctx context.Context, g *globals, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("resolve", stderr)
+	g.register(fs)
+	vendorArg := fs.String("vendor", "", "optional vendor name")
+	formatArg := fs.String("format", "text", "output format: text or json")
+	var names []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return err
+			}
+			return usageError{err.Error()}
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		names = append(names, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(names) == 0 {
+		return usageError{"resolve: product name is required"}
+	}
+	format, err := output.ParseFormat(*formatArg)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	query := strings.Join(names, " ")
+	store, err := g.openStore(ctx, stderr)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	engine, err := matcher.New(ctx, store)
+	if err != nil {
+		return err
+	}
+	cands, err := engine.ResolveProduct(ctx, query, *vendorArg)
+	if err != nil {
+		return err
+	}
+	if format == output.JSON {
+		info, err := databaseInfo(ctx, store)
+		if err != nil {
+			return err
+		}
+		return output.WriteResolveJSON(stdout, query, cands, info)
+	}
+	return output.WriteResolveText(stdout, query, cands)
 }
 
 func cmdCVE(ctx context.Context, g *globals, args []string, stdout, stderr io.Writer) error {
@@ -440,7 +611,7 @@ func cmdNmap(ctx context.Context, g *globals, args []string, stdin io.Reader, st
 func cmdIngest(ctx context.Context, g *globals, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := newFlagSet("ingest", stderr)
 	g.register(fs)
-	fromArg := fs.String("from", "httpx", "fingerprinter whose output to read: httpx or webanalyze")
+	fromArg := fs.String("from", "httpx", "input format: httpx, webanalyze, nuclei, packages, or sbom")
 	formatArg := fs.String("format", "text", "output format: text or json")
 	var files []string
 	for {
@@ -472,7 +643,58 @@ func cmdIngest(ctx context.Context, g *globals, args []string, stdin io.Reader, 
 		defer f.Close()
 		in = f
 	}
-	targets, err := ingest.Parse(in, ingest.Format(*fromArg))
+	from := strings.ToLower(strings.TrimSpace(*fromArg))
+	if from == "nuclei" {
+		store, err := g.openStore(ctx, stderr)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		engine, err := matcher.New(ctx, store)
+		if err != nil {
+			return err
+		}
+		rep, err := ingest.ParseNucleiEnriched(ctx, in, engine)
+		if err != nil {
+			return err
+		}
+		if format == output.JSON {
+			info, err := databaseInfo(ctx, store)
+			if err != nil {
+				return err
+			}
+			return output.WriteNucleiJSON(stdout, rep, info)
+		}
+		return output.WriteNucleiText(stdout, rep)
+	}
+	if from == "packages" || from == "sbom" {
+		deps, err := ingest.ParsePackages(in)
+		if err != nil {
+			return err
+		}
+		store, err := g.openStore(ctx, stderr)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		engine, err := matcher.New(ctx, store)
+		if err != nil {
+			return err
+		}
+		rep, err := ingest.AnalysePackages(ctx, deps, engine)
+		if err != nil {
+			return err
+		}
+		if format == output.JSON {
+			info, err := databaseInfo(ctx, store)
+			if err != nil {
+				return err
+			}
+			return output.WritePackageReportJSON(stdout, rep, info)
+		}
+		return output.WritePackageReportText(stdout, rep)
+	}
+	targets, err := ingest.Parse(in, ingest.Format(from))
 	if err != nil {
 		return err
 	}
@@ -535,10 +757,17 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	webappanalyzer := fs.String("webappanalyzer", "", "webappanalyzer technologies dir (derive http_tech); empty to skip")
 	noEPSS := fs.Bool("no-epss", false, "build without FIRST EPSS scores")
 	epssPath := fs.String("epss", "", "EPSS CSV snapshot (gzipped); default: fetched (--cache) or found in --offline-from")
-	noExploits := fs.Bool("no-exploits", false, "build without Metasploit/Exploit-DB/Nuclei exploit references")
+	noExploits := fs.Bool("no-exploits", false, "build without Metasploit/Exploit-DB/Nuclei/GitHub-PoC exploit references")
 	msfPath := fs.String("metasploit", "", "Metasploit modules_metadata_base.json; default: fetched or found in --offline-from")
 	edbPath := fs.String("exploitdb", "", "Exploit-DB files_exploits.csv; default: fetched or found in --offline-from")
 	nucleiPath := fs.String("nuclei", "", "Nuclei templates cves.json index; default: fetched or found in --offline-from")
+	noGitHubPoCs := fs.Bool("no-github-pocs", false, "build without nomi-sec/PoC-in-GitHub references")
+	ghPoCPath := fs.String("github-pocs", "", "PoC-in-GitHub zip archive; default: fetched or found in --offline-from")
+	noEOL := fs.Bool("no-eol", false, "build without endoflife.date product lifecycle data")
+	eolPath := fs.String("eol", "", "endoflife.date full products JSON; default: fetched or found in --offline-from")
+	noCVEListV5 := fs.Bool("no-cvelistv5", false, "build without CVEListV5 fallback for config-less NVD CVEs")
+	cveListPath := fs.String("cvelistv5", "", "CVEProject/cvelistV5 zip archive; default: fetched or found in --offline-from")
+	noOSVPackages := fs.Bool("no-osv-packages", false, "build without OSV package ecosystem advisories (npm, PyPI, Packagist, Go, Maven)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return err
@@ -551,6 +780,7 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	logf := func(f string, a ...any) { fmt.Fprintf(stderr, f+"\n", a...) }
 	var feeds []build.Feed
 	var kev string
+	var cvelistTag string
 	var err error
 	if *cache != "" {
 		fetcher := build.NewFetcher("bunyip-builder", logf)
@@ -586,6 +816,21 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 					return err
 				}
 			}
+			if !*noGitHubPoCs && *ghPoCPath == "" {
+				if *ghPoCPath, err = fetcher.SyncGitHubPoCs(*cache); err != nil {
+					return err
+				}
+			}
+		}
+		if !*noEOL && *eolPath == "" {
+			if *eolPath, err = fetcher.SyncProductEOL(*cache); err != nil {
+				return err
+			}
+		}
+		if !*noCVEListV5 && *cveListPath == "" {
+			if *cveListPath, cvelistTag, err = fetcher.SyncCVEListV5(*cache); err != nil {
+				return err
+			}
 		}
 	} else {
 		if feeds, err = build.LocalFeeds(*offlineFrom); err != nil {
@@ -608,6 +853,15 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 			if *nucleiPath == "" {
 				*nucleiPath = build.LocalNuclei(*offlineFrom)
 			}
+			if !*noGitHubPoCs && *ghPoCPath == "" {
+				*ghPoCPath = build.LocalGitHubPoCs(*offlineFrom)
+			}
+		}
+		if !*noEOL && *eolPath == "" {
+			*eolPath = build.LocalProductEOL(*offlineFrom)
+		}
+		if !*noCVEListV5 && *cveListPath == "" {
+			*cveListPath = build.LocalCVEListV5(*offlineFrom)
 		}
 	}
 	bopts := build.Options{AllowSmall: *allowSmall, Log: logf}
@@ -662,6 +916,44 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 			return err
 		}
 		bopts.Exploits = append(bopts.Exploits, nuc...)
+	}
+	if *ghPoCPath != "" {
+		ghp, err := build.LoadGitHubPoCs(*ghPoCPath)
+		if err != nil {
+			return err
+		}
+		bopts.Exploits = append(bopts.Exploits, ghp...)
+	}
+	if *eolPath != "" {
+		eol, err := build.LoadProductEOL(*eolPath)
+		if err != nil {
+			return err
+		}
+		bopts.ProductEOL, bopts.ProductEOLDate = eol.Rows, eol.GeneratedAt
+	}
+	if *cveListPath != "" {
+		bopts.CVEListV5Path, bopts.CVEListV5Release = *cveListPath, cvelistTag
+	}
+	if !*noOSVPackages {
+		for _, eco := range build.OSVPackageEcosystems {
+			var zipPath string
+			if *cache != "" {
+				osv := build.NewFetcher("bunyip-builder", logf)
+				exp, ferr := osv.SyncOSV(*cache, eco)
+				if ferr != nil {
+					return ferr
+				}
+				zipPath = exp
+			} else {
+				if zipPath, err = build.VerifyLocalOSV(*offlineFrom, eco); err != nil {
+					return err
+				}
+				if zipPath == "" {
+					continue
+				}
+			}
+			bopts.OSVPackages = append(bopts.OSVPackages, build.OSVPackageInput{Ecosystem: eco, ZipPath: zipPath})
+		}
 	}
 	if !*noDistro {
 		if bopts.PackageMap, err = build.LoadPackageMap(*pkgMapPath); err != nil {

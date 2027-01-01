@@ -74,7 +74,8 @@ CREATE TABLE cve_matches (
     config_operator         TEXT NOT NULL DEFAULT 'OR' CHECK (config_operator IN ('AND', 'OR')),
     and_node_siblings       INTEGER NOT NULL DEFAULT 0 CHECK (and_node_siblings IN (0, 1)),
     and_config_siblings     INTEGER NOT NULL DEFAULT 0 CHECK (and_config_siblings IN (0, 1)),
-    version_key             TEXT NOT NULL DEFAULT ''
+    version_key             TEXT NOT NULL DEFAULT '',
+    rule_source             TEXT NOT NULL DEFAULT 'nvd'
 );
 
 -- Evidence that a public exploit exists. References only; no exploit code.
@@ -257,9 +258,74 @@ CREATE TABLE http_tech (
     PRIMARY KEY (name, vendor, product)
 ) WITHOUT ROWID;
 
+-- Deterministic, explainable exposure and attack-class triage computed at
+-- build time from CVSS vectors, CWEs, KEV and exploit evidence metadata.
+CREATE TABLE cve_triage (
+    cve_id           TEXT PRIMARY KEY,
+    attack_vector    TEXT NOT NULL DEFAULT '',   -- network, adjacent, local, physical
+    auth_required    TEXT NOT NULL DEFAULT '',   -- none, low, high
+    user_interaction TEXT NOT NULL DEFAULT '',   -- none, required
+    remote_unauth    INTEGER NOT NULL DEFAULT 0 CHECK (remote_unauth IN (0, 1)),
+    attack_class     TEXT NOT NULL DEFAULT '',   -- comma-separated: rce, auth_bypass, sqli, ssrf, ...
+    exploit_maturity TEXT NOT NULL DEFAULT ''    -- kev, template, weaponized, poc, reference, none
+) WITHOUT ROWID;
+
+-- Product release-cycle end-of-life data (from endoflife.date), keyed by
+-- canonical CPE vendor:product and version cycle (e.g. php 8.2, tomcat 9).
+CREATE TABLE product_eol (
+    cpe_part     TEXT NOT NULL,
+    cpe_vendor   TEXT NOT NULL,
+    cpe_product  TEXT NOT NULL,
+    cycle        TEXT NOT NULL,
+    product_slug TEXT NOT NULL,
+    label        TEXT NOT NULL,
+    release_date TEXT NOT NULL DEFAULT '',
+    eol          TEXT NOT NULL DEFAULT '',       -- YYYY-MM-DD, or '' if not scheduled
+    is_eol       INTEGER NOT NULL DEFAULT 0 CHECK (is_eol IN (0, 1)),
+    is_lts       INTEGER NOT NULL DEFAULT 0 CHECK (is_lts IN (0, 1)),
+    latest       TEXT NOT NULL DEFAULT '',
+    source       TEXT NOT NULL,
+    PRIMARY KEY (cpe_part, cpe_vendor, cpe_product, cycle)
+) WITHOUT ROWID;
+
+-- Unified normalized product name -> canonical CPE lookup index, derived at
+-- build time from http_tech, product_names, aliases and product_eol. Enables
+-- O(1) indexed resolution for `bunyip query --product`, `bunyip resolve` and
+-- direct read-only SQLite callers without ad-hoc LIKE scans.
+CREATE TABLE product_index (
+    norm_name    TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    cpe_part     TEXT NOT NULL,
+    cpe_vendor   TEXT NOT NULL,
+    cpe_product  TEXT NOT NULL,
+    confidence   TEXT NOT NULL CHECK (confidence IN ('HIGH', 'MEDIUM')),
+    source       TEXT NOT NULL,
+    PRIMARY KEY (norm_name, cpe_part, cpe_vendor, cpe_product)
+) WITHOUT ROWID;
+
+-- Package-ecosystem vulnerability advisories from OSV.dev (npm, PyPI,
+-- Packagist, Go, Maven; malware-only MAL-* entries excluded). Linked to cves
+-- via cve_id when assigned so KEV, EPSS, exploits and cve_triage enrich them.
+CREATE TABLE osv_packages (
+    id            INTEGER PRIMARY KEY,
+    advisory_id   TEXT NOT NULL,
+    cve_id        TEXT NOT NULL DEFAULT '',
+    ecosystem     TEXT NOT NULL,                 -- lower-case: npm, pypi, packagist, go, maven
+    package       TEXT NOT NULL,                 -- lower-case package name
+    introduced    TEXT NOT NULL DEFAULT '',      -- inclusive start ('0' = from beginning)
+    fixed         TEXT NOT NULL DEFAULT '',      -- exclusive fix version ('' if unfixed)
+    last_affected TEXT NOT NULL DEFAULT '',      -- inclusive last affected version (optional)
+    severity      TEXT NOT NULL DEFAULT '',
+    summary       TEXT NOT NULL DEFAULT '',
+    modified_at   TEXT
+);
+
 CREATE INDEX idx_distro_adv_lookup   ON distro_advisories (distro, package, release, cve_id);
 CREATE INDEX idx_distro_adv_cve      ON distro_advisories (cve_id);
 CREATE INDEX idx_distro_pkgver_up    ON distro_package_versions (distro, package, upstream);
 CREATE INDEX idx_distro_packages_cpe ON distro_packages (cpe_part, cpe_vendor, cpe_product);
+CREATE INDEX idx_cve_triage_exposure ON cve_triage (remote_unauth, exploit_maturity);
+CREATE INDEX idx_osv_pkg_lookup      ON osv_packages (ecosystem, package);
+CREATE INDEX idx_osv_pkg_cve         ON osv_packages (cve_id) WHERE cve_id != '';
 
-INSERT INTO database_metadata (key, value) VALUES ('schema_version', '13');
+INSERT INTO database_metadata (key, value) VALUES ('schema_version', '14');

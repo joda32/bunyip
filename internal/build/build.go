@@ -35,8 +35,16 @@ type Options struct {
 	EPSS      []EPSSRow
 	EPSSModel string
 	EPSSDate  string
-	// Optional enriched exploit references (Metasploit, Exploit-DB).
+	// Optional enriched exploit references (Metasploit, Exploit-DB, Nuclei, GitHub PoCs).
 	Exploits []ExploitRow
+	// Optional endoflife.date product release cycles.
+	ProductEOL     []ProductEOLRow
+	ProductEOLDate string
+	// Optional OSV package-ecosystem exports (npm, PyPI, Packagist, Go, Maven).
+	OSVPackages []OSVPackageInput
+	// Optional CVEProject/cvelistV5 zip for filling config-less NVD CVEs.
+	CVEListV5Path    string
+	CVEListV5Release string
 }
 
 // Stats summarises a build.
@@ -44,6 +52,10 @@ type Stats struct {
 	Loaded, Replaced, Unchanged, Rejected int
 	SkippedRules                          []string
 	ExploitCounts                         map[string]int // extra exploit refs inserted, by source
+	CVEListV5                             CVEListV5Stats
+	OSVPackageRows                        int
+	TriageRows                            int
+	ProductIndexRows                      int
 }
 
 // BuildNVDKEV creates a database at out from NVD feeds and the KEV catalogue
@@ -145,8 +157,8 @@ func BuildNVDKEV(ctx context.Context, out string, feeds []Feed, kevPath string, 
 			return stats, err
 		}
 		stats.ExploitCounts = counts
-		log("  exploit intel: %d metasploit, %d exploit-db, %d nuclei references (for known CVEs)",
-			counts[msfSource], counts[edbSource], counts[nucleiSource])
+		log("  exploit intel: %d metasploit, %d exploit-db, %d nuclei, %d github-poc references (for known CVEs)",
+			counts[msfSource], counts[edbSource], counts[nucleiSource], counts[githubPoCSource])
 	}
 
 	if len(opts.Distros) > 0 || len(opts.PackageMap) > 0 || len(opts.Releases) > 0 {
@@ -157,6 +169,43 @@ func BuildNVDKEV(ctx context.Context, out string, feeds []Feed, kevPath string, 
 
 	if err := insertCurated(ctx, db, opts); err != nil {
 		return stats, err
+	}
+
+	if len(opts.ProductEOL) > 0 {
+		if err := insertProductEOL(ctx, db, opts.ProductEOL); err != nil {
+			return stats, err
+		}
+		log("  product EOL: %d release cycles", len(opts.ProductEOL))
+	}
+
+	if n, err := populateProductIndex(ctx, db); err != nil {
+		return stats, err
+	} else {
+		stats.ProductIndexRows = n
+		log("  product index: %d normalized entries", n)
+	}
+
+	if opts.CVEListV5Path != "" {
+		st5, err := loadCVEListV5Fallback(ctx, db, opts.CVEListV5Path, log)
+		if err != nil {
+			return stats, err
+		}
+		stats.CVEListV5 = st5
+	}
+
+	if len(opts.OSVPackages) > 0 {
+		n, err := loadOSVPackages(ctx, db, opts.OSVPackages, log)
+		if err != nil {
+			return stats, err
+		}
+		stats.OSVPackageRows = n
+	}
+
+	if n, err := populateCVETriage(ctx, db); err != nil {
+		return stats, err
+	} else {
+		stats.TriageRows = n
+		log("  cve triage: %d CVEs classified", n)
 	}
 
 	if err := writeMetadata(ctx, db, ordered, cat, opts, &stats); err != nil {
@@ -390,6 +439,15 @@ func writeMetadata(ctx context.Context, db *sql.DB, feeds []Feed, cat KEVCatalog
 		{"exploit_metasploit", fmt.Sprintf("%d", stats.ExploitCounts[msfSource])},
 		{"exploit_exploitdb", fmt.Sprintf("%d", stats.ExploitCounts[edbSource])},
 		{"exploit_nuclei", fmt.Sprintf("%d", stats.ExploitCounts[nucleiSource])},
+		{"exploit_github_poc", fmt.Sprintf("%d", stats.ExploitCounts[githubPoCSource])},
+		{"product_eol_generated_at", opts.ProductEOLDate},
+		{"product_eol_cycles", countStr(ctx, db, "SELECT COUNT(*) FROM product_eol")},
+		{"product_index_entries", fmt.Sprintf("%d", stats.ProductIndexRows)},
+		{"cvelistv5_release", opts.CVEListV5Release},
+		{"cvelistv5_cves_filled", fmt.Sprintf("%d", stats.CVEListV5.CVEsFilled)},
+		{"cvelistv5_rules_added", fmt.Sprintf("%d", stats.CVEListV5.RulesAdded)},
+		{"osv_package_advisories", fmt.Sprintf("%d", stats.OSVPackageRows)},
+		{"cve_triage_rows", fmt.Sprintf("%d", stats.TriageRows)},
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

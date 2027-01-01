@@ -17,7 +17,7 @@ import (
 )
 
 // SchemaVersion is the schema version this build understands.
-const SchemaVersion = "13"
+const SchemaVersion = "14"
 
 // Sentinel errors so the CLI can report failures clearly.
 var (

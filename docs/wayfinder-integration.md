@@ -1,0 +1,258 @@
+# Wayfinder v2 Integration & Upgrade Reference (Bunyip v0.4.0 → v0.5.0, Schema v14)
+
+> **Audience:** Wayfinder v2 developers and autonomous sessions integrating with Bunyip (`wf2-api` `researcher.py` and `wf2-worker` `network_recon.py`).
+> This document details every capability added in **Bunyip v0.4.0 and v0.5.0**, the **schema v14** additive tables, exact CLI contracts, direct read-only SQLite query recipes, and nightly DB distribution mechanics.
+
+---
+
+## 1. Backward-Compatibility Contract
+
+All existing Wayfinder v2 integration paths remain **100% backward-compatible**:
+
+1. **Worker CLI (`network_recon.py`):**
+   - `bunyip --db "$BUNYIP_DB" nmap --format json /path/to/nmap.xml`
+   - `bunyip --db "$BUNYIP_DB" ingest --from httpx --format json /path/to/httpx.json`
+   - Existing `output_version: "1"` JSON shape (`report.hosts[].windows[]`, `report.hosts[].services[].result`, distro `FIXED` verdicts) is preserved; all new fields are strictly additive (`omitempty`).
+2. **Control-Plane Direct SQLite (`researcher.py`, `mode=ro`):**
+   - Every table and column queried in schema v13 (`cves`, `kev`, `epss`, `exploit_evidence`, `cve_matches`, `http_tech`, `distro_*`, `aliases`, `product_names`, `http_apps`, `windows_builds`, `database_metadata`) is unchanged.
+   - Schema version is now **`14`** (additive tables + additive `cve_matches.rule_source` column with default `'nvd'`).
+   - **Zero-downtime concurrent reads during updates:** `bunyip pull` / `bunyip bundle import` now hardlinks `<db>.previous` before executing a **single atomic `os.Rename`** onto `<db>`, eliminating the brief `ENOENT` race window for concurrent `mode=ro` SQLite readers.
+3. **Strictly offline at query time:** `query`, `cve`, `resolve`, `nmap`, `ingest`, `nse`, `info`, `db` never make outbound network calls. Only `update`, `build --cache`, and `pull` touch the network.
+
+---
+
+## 2. What Changed in v0.4.0 and v0.5.0
+
+### 2.1 Enriched Exploit Intelligence (`exploit_evidence`)
+Every `exploit_evidence` row now populates `verified` (`0`/`1`) and structured `metadata_json`, and Bunyip ranks exploit evidence deterministically by signal strength:
+
+| Priority Rank | `source` | `reference_type` | `verified` Meaning | `metadata_json` Fields |
+|---|---|---|---|---|
+| 1 (highest) | `nuclei` | `template` | `1` (curated ProjectDiscovery template) | `template_id`, `name`, `severity`, `tags[]`, `cwe[]` |
+| 2 | `metasploit` | `module` | `1` when MSF `rank >= 400` (Good/Great/Excellent) | `module_type`, `rank`, `rank_name`, `name`, `rport`, `disclosure_date`, `platform`, `check` |
+| 3 | `exploit-db` | `exploit` | `1` when EDB `verified == 1` | `type` (`webapps`/`remote`/`local`/`dos`), `platform`, `port`, `description`, `date_published`, `tags[]` |
+| 4 | `github-poc` | `poc` | `0` (top 3 non-fork repos per CVE by stars from `nomi-sec/PoC-in-GitHub`) | `repo`, `stars`, `forks`, `description`, `pushed_at` |
+| 5 | `nvd-reference` | `exploit-reference` | `0` | `reference_source`, `tags[]` |
+
+> **Important semantic note:** `verified = 1` means **source-verified PoC/template** (e.g. Exploit-DB verified, Metasploit Good+ rank, or Nuclei template), never proof that a scanned target is exploitable.
+
+**How Wayfinder's Tier 2a URL resolver can use new sources:**
+- `source == "nuclei"` → `reference` is the relative template path (e.g. `http/cves/2025/CVE-2025-31324.yaml`) → resolve locally in the worker's Nuclei templates directory OR fetch `https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/{reference}`.
+- `source == "github-poc"` → `reference` is already the direct `https://github.com/<owner>/<repo>` URL; `metadata_json.stars` and `metadata_json.description` let Tier 2a rank candidates before fetching.
+- `source == "metasploit"` / `"exploit-db"` → `metadata_json.type` / `module_type` / `rport` lets Wayfinder immediately filter out `local` / `dos` entries before fetching raw code.
+
+### 2.2 Closing the NVD Configuration Blind Spot (`CVEListV5` Fallback)
+`bunyip update` now pulls `CVEProject/cvelistV5` (latest midnight release) and generates applicability rules **strictly for CVEs in `cves` that have zero NVD `cve_configurations`**:
+- **Tier 1 (`rule_source = 'cvelistv5-adp'`):** Explicit application CPE 2.3 strings from CISA ADP / CNA `affected[].cpes` (confidence capped at `HIGH`).
+- **Tier 2 (`rule_source = 'cvelistv5-cna'`):** CNA `affected[]` vendor/product/version blocks resolved strictly via Bunyip's `product_index` and curated enterprise CNA mappings (SAP NetWeaver, Ivanti, Fortinet, PAN-OS, Citrix NetScaler, F5 BIG-IP, SharePoint, Exchange, Oracle WebLogic, Adobe AEM/ColdFusion, Atlassian, VMware/Broadcom, etc.) — confidence capped at `MEDIUM`.
+- NVD rules (`rule_source = 'nvd'`) are **never overwritten or diluted**.
+- `database_metadata` tracks `cvelistv5_release`, `cvelistv5_cves_filled`, and `cvelistv5_rules_added`.
+
+### 2.3 Curated Enterprise Product Catalog & Multi-CPE Web Ingest
+- Embedded first-party catalog (`data/http_tech_curated.json`) is merged with webappanalyzer into `http_tech` at build time (covering SAP NetWeaver, Oracle WebLogic/EBS/OAM, F5 BIG-IP, Citrix NetScaler/ADC, Ivanti/Pulse, Microsoft SharePoint/Exchange/IIS/Sitecore, Adobe AEM/ColdFusion, Atlassian, ForgeRock, MuleSoft, Keycloak, Spring Boot, Fortinet, PAN-OS, VMware, etc.).
+- `bunyip ingest --from httpx|webanalyze` now supports **1-to-many** technology → CPE mappings (e.g. `SAP NetWeaver` queries `sap:netweaver`, `sap:netweaver_as_java`, `sap:netweaver_application_server_java`, `sap:netweaver_application_server_abap`).
+- `data/http_apps.json`, `data/aliases.json`, and `data/windows_builds.json` (Windows 11 25H2 build `26200`) have been expanded.
+
+### 2.4 Schema v14 New Tables
+
+#### `cve_triage` (`WITHOUT ROWID`, PK `cve_id`, indexed on `(remote_unauth, exploit_maturity)`)
+Deterministic, explainable exposure and attack-class classification computed at build time from CVSS v3/v4 vectors, CWE IDs, KEV, and exploit metadata:
+| Column | Values |
+|---|---|
+| `cve_id` | Primary key (`CVE-YYYY-NNNN`) |
+| `attack_vector` | `network`, `adjacent`, `local`, `physical`, or `""` |
+| `auth_required` | `none`, `low`, `high`, or `""` |
+| `user_interaction` | `none`, `required`, or `""` |
+| `remote_unauth` | `1` iff `AV:N` AND `PR:N` AND `UI:N`, else `0` |
+| `attack_class` | Comma-separated canonical classes: `auth_bypass`, `command_injection`, `deserialization`, `dos`, `file_upload`, `info_disclosure`, `memory_corruption`, `path_traversal`, `privesc`, `rce`, `sqli`, `ssrf`, `xss`, `xxe` |
+| `exploit_maturity` | Highest verified signal: `kev` > `template` (Nuclei) > `weaponized` (MSF exploit/verified) > `poc` (EDB / GitHub PoC / MSF aux) > `reference` (NVD) > `none` |
+
+#### `product_eol` (`WITHOUT ROWID`, PK `(cpe_part, cpe_vendor, cpe_product, cycle)`)
+Offline snapshot of `endoflife.date` (~293 CPE-mapped products: PHP, Apache httpd, Nginx, Tomcat, Node.js, PostgreSQL, MySQL, Redis, OpenSSL, WordPress, Drupal, Jenkins, GitLab, etc.).
+- Columns: `cpe_part`, `cpe_vendor`, `cpe_product`, `cycle`, `product_slug`, `label`, `release_date`, `eol`, `is_eol`, `is_lts`, `latest`, `source`.
+- Automatically attached to `result.product_eol` on `bunyip query`, `nmap`, and `ingest` when the queried version matches a release cycle (and emits an EOL warning when `is_eol == true`).
+
+#### `product_index` (`WITHOUT ROWID`, PK `(norm_name, cpe_part, cpe_vendor, cpe_product)`)
+Unified normalized product-name → canonical CPE lookup table derived from `http_tech`, `product_names`, `aliases`, and `product_eol`.
+- Normalization rule (`NormalizeProductKey`): lowercase ASCII, collapse any non-`[a-z0-9]` run to `_`, strip leading/trailing `_` (e.g. `"SAP NetWeaver"` → `"sap_netweaver"`, `"F5 BIG-IP"` → `"f5_big_ip"`).
+- Replaces ad-hoc `LIKE` fallbacks in `researcher.py` with O(1) indexed lookups.
+
+#### `osv_packages` (indexed on `(ecosystem, package)` and `(cve_id)`)
+Package-ecosystem vulnerability ranges from OSV.dev for **`npm`**, **`pypi`**, **`packagist`**, **`go`**, and **`maven`** (malicious-package `MAL-*` spam excluded).
+- Columns: `id`, `advisory_id`, `cve_id`, `ecosystem`, `package`, `introduced`, `fixed`, `last_affected`, `severity`, `summary`, `modified_at`.
+- Linked to `cves` via `cve_id` so KEV, EPSS, `exploit_evidence`, and `cve_triage` enrich every package hit automatically.
+
+---
+
+## 3. New & Updated CLI Commands for Wayfinder v2
+
+### 3.1 Version-Aware Product Query (`wf2-api` Control Plane)
+```bash
+bunyip --db "$BUNYIP_DB" query --product "SAP NetWeaver" --version "7.50" --format json
+bunyip --db "$BUNYIP_DB" query --product "apache:http_server" --version "2.4.49" --format json
+bunyip --db "$BUNYIP_DB" query --product "PHP" --version "8.1.10" --distro ubuntu --format json
+```
+Returns the standard `output_version: "1"` JSON with `result.product_eol`, per-CVE `attack_vector`, `auth_required`, `remote_unauth`, `attack_class`, `exploit_maturity`, `priority`, `epss_score`, ranked `exploit_evidence[].metadata`, and `matched_rules[].rule_source`.
+
+### 3.2 Fast Offline CVE Lookup (`<5ms`)
+```bash
+bunyip --db "$BUNYIP_DB" cve CVE-2025-31324 CVE-2020-6287 --format json
+# Optional: include affected product summary (scans cve_matches; slower on full DB)
+bunyip --db "$BUNYIP_DB" cve CVE-2020-6287 --with-products --format json
+```
+JSON envelope:
+```json
+{
+  "output_version": "1",
+  "database": { "path": "...", "schema_version": "14", "database_version": "..." },
+  "cves": [
+    {
+      "cve": "CVE-2025-31324",
+      "found": true,
+      "cvss": 10.0,
+      "severity": "CRITICAL",
+      "has_cpe_configurations": true,
+      "known_exploited": true,
+      "known_ransomware": true,
+      "epss_score": 0.94,
+      "public_exploit": true,
+      "exploit_sources": ["nuclei", "github-poc"],
+      "exploit_evidence": [
+        {
+          "source": "nuclei",
+          "reference": "http/cves/2025/CVE-2025-31324.yaml",
+          "reference_type": "template",
+          "verified": true,
+          "metadata": { "template_id": "CVE-2025-31324", "severity": "critical", "tags": ["cve", "rce"] }
+        }
+      ],
+      "priority": "act",
+      "attack_vector": "network",
+      "auth_required": "none",
+      "user_interaction": "none",
+      "remote_unauth": true,
+      "attack_class": ["file_upload", "rce"],
+      "exploit_maturity": "kev"
+    }
+  ]
+}
+```
+
+### 3.3 Streaming Batch Query Mode (Zero Per-Query Startup Overhead)
+Keep SQLite and compiled matchers warm in memory for high-volume `wf2-api` lookups:
+```bash
+printf '%s\n' \
+  '{"id":"1","product":"SAP NetWeaver","version":"7.50"}' \
+  '{"id":"2","ecosystem":"npm","package":"lodash","version":"4.17.20"}' \
+  '{"id":"3","cve":"CVE-2025-31324"}' \
+  | bunyip --db "$BUNYIP_DB" query --batch
+```
+Emits one JSON object per line (`{"id": "...", "result": ... | "package": ... | "cve": ... | "error": "..."}`).
+
+### 3.4 Product Name Resolution Debug Helper
+```bash
+bunyip --db "$BUNYIP_DB" resolve "F5 BIG-IP" --format json
+```
+Returns `candidates[]` with `part`, `vendor`, `product`, `cpe`, `confidence`, `source`.
+
+### 3.5 Package & SBOM Queries / Ingest
+```bash
+# Single package lookup
+bunyip --db "$BUNYIP_DB" query --ecosystem npm --package lodash --version 4.17.20 --format json
+
+# Manifest / lockfile / CycloneDX SBOM / JSONL ingest
+bunyip --db "$BUNYIP_DB" ingest --from packages --format json package.json
+bunyip --db "$BUNYIP_DB" ingest --from packages --format json requirements.txt
+bunyip --db "$BUNYIP_DB" ingest --from packages --format json go.mod
+bunyip --db "$BUNYIP_DB" ingest --from sbom --format json cyclonedx-bom.json
+```
+
+### 3.6 Nuclei JSONL Ingest & Offline Enrichment
+```bash
+nuclei -l targets.txt -jsonl -o nuclei.jsonl
+bunyip --db "$BUNYIP_DB" ingest --from nuclei --format json nuclei.jsonl
+```
+Deduplicates CVE hits per `(host, cve, template_id)` and enriches each with KEV, EPSS, ranked `exploit_evidence`, `cve_triage` (`remote_unauth`, `attack_class`, `exploit_maturity`), and `priority`.
+
+### 3.7 Database Health & Freshness (`Settings UI`)
+```bash
+bunyip --db "$BUNYIP_DB" info --format json
+```
+Returns `schema_version`, `database_version`, `nvd_last_modified`, `data_age_days`, `stale`, `cves`, `cves_without_cpe_data`, `tables` (all table row counts), and `metadata` (including `exploit_nuclei`, `exploit_metasploit`, `exploit_exploitdb`, `exploit_github_poc`, `cvelistv5_cves_filled`, `osv_package_advisories`, `product_eol_cycles`, `cve_triage_rows`).
+
+---
+
+## 4. Direct Read-Only SQLite Recipes for `researcher.py`
+
+If `researcher.py` continues querying `bunyip.sqlite` directly with `mode=ro`, here are the recommended schema v14 queries:
+
+```sql
+-- 1. O(1) normalized product lookup (replace LIKE fallbacks)
+-- Python norm_name: re.sub(r'[^a-z0-9]+', '_', name.lower().strip()).strip('_')
+SELECT cpe_vendor, cpe_product, confidence, source
+FROM product_index
+WHERE norm_name = ?
+ORDER BY CASE confidence WHEN 'HIGH' THEN 0 ELSE 1 END;
+
+-- 2. Ranked, verified-first exploit evidence with structured metadata
+SELECT source, reference, reference_type, verified, metadata_json
+FROM exploit_evidence
+WHERE cve_id = ?
+ORDER BY CASE source
+    WHEN 'nuclei'        THEN 0
+    WHEN 'metasploit'    THEN 1
+    WHEN 'exploit-db'    THEN 2
+    WHEN 'github-poc'    THEN 3
+    WHEN 'nvd-reference' THEN 5
+    ELSE 4
+END, verified DESC, reference;
+
+-- 3. High-signal remote-unauth CVEs for a resolved vendor:product
+SELECT DISTINCT m.cve_id, c.cvss_v3_score, c.severity, t.attack_class,
+       t.exploit_maturity, e.score AS epss, m.rule_source
+FROM cve_matches m
+JOIN cves c ON c.cve_id = m.cve_id
+JOIN cve_triage t ON t.cve_id = m.cve_id
+LEFT JOIN epss e ON e.cve_id = m.cve_id
+WHERE m.criteria_part = 'a'
+  AND m.criteria_vendor = ?
+  AND m.criteria_product = ?
+  AND m.vulnerable = 1
+  AND t.remote_unauth = 1
+ORDER BY CASE t.exploit_maturity
+    WHEN 'kev'        THEN 0
+    WHEN 'template'   THEN 1
+    WHEN 'weaponized' THEN 2
+    WHEN 'poc'        THEN 3
+    ELSE 4
+END, COALESCE(e.score, 0) DESC, COALESCE(c.cvss_v3_score, 0) DESC
+LIMIT 50;
+
+-- 4. Product EOL lookup
+SELECT cycle, label, eol, is_eol, is_lts, latest
+FROM product_eol
+WHERE cpe_part = 'a' AND cpe_vendor = ? AND cpe_product = ?
+ORDER BY cycle DESC;
+
+-- 5. OSV package advisory lookup (npm, pypi, packagist, go, maven)
+SELECT advisory_id, cve_id, introduced, fixed, last_affected, severity, summary
+FROM osv_packages
+WHERE ecosystem = ? AND package = ?;
+```
+
+---
+
+## 5. Multi-Node Nightly Database Sync
+
+Bunyip's GitHub Actions workflow ([`.github/workflows/build-db.yml`](../.github/workflows/build-db.yml)) rebuilds and signs the full schema v14 database every night at 06:00 UTC and publishes it to the rolling `db-latest` release.
+
+On each Wayfinder node (`.10`, `.110`, `.93`), run on a daily cron/systemd timer:
+
+```bash
+bunyip --db /storage/bunyip/bunyip.sqlite pull --pubkey /etc/bunyip/bunyip-db.pub
+```
+
+- Skips immediately if already on the latest `database_version`.
+- Verifies Ed25519 signature, SHA-256, schema compatibility, SQLite `quick_check`, and anti-rollback before touching `/storage/bunyip/bunyip.sqlite`.
+- Swaps atomically via hardlink + single `rename(2)`, safe while `wf2-api` and worker containers hold concurrent `mode=ro` SQLite connections.
+- Note: Upgrade the `bunyip` binary to **v0.5.0** on Wayfinder workers/hosts before pulling a **schema v14** database (schema v14 databases require Bunyip v0.5.0+; `bunyip pull` enforces schema compatibility automatically and refuses mismatched bundles).

@@ -121,7 +121,7 @@ func TestQueryJSONFromCPE22(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
 		t.Fatalf("invalid JSON: %v\n%s", err, r.stdout)
 	}
-	if doc.OutputVersion != "1" || doc.Database.SchemaVersion != "13" || doc.Database.Dataset != "synthetic-fixture" {
+	if doc.OutputVersion != "1" || doc.Database.SchemaVersion != "14" || doc.Database.Dataset != "synthetic-fixture" {
 		t.Errorf("unexpected envelope: %+v", doc)
 	}
 	res := doc.Result
@@ -227,7 +227,7 @@ func TestInfoVerifyStats(t *testing.T) {
 	db := initDB(t)
 
 	r := cli("--db", db, "info")
-	if r.code != exitOK || !strings.Contains(r.stdout, "Schema version:    13") ||
+	if r.code != exitOK || !strings.Contains(r.stdout, "Schema version:    14") ||
 		!strings.Contains(r.stdout, "synthetic-fixture") || !strings.Contains(r.stdout, "Data age:") ||
 		!strings.Contains(r.stdout, "CVEs without CPE applicability data: 1 of 13") {
 		t.Errorf("info: exit %d\n%s%s", r.code, r.stdout, r.stderr)
@@ -299,7 +299,7 @@ func TestErrors(t *testing.T) {
 		{"malformed 2.3 cpe", []string{"--db", db, "query", "--cpe", "cpe:2.3:a:apache"}, exitError, "malformed CPE"},
 		{"insufficient identity", []string{"--db", db, "query", "--cpe", "cpe:/a:apache"}, exitError, "insufficient identity"},
 		{"unsupported format", []string{"--db", db, "query", "--cpe", "cpe:/a:a:b:1", "--format", "xml"}, exitUsage, "unsupported format"},
-		{"missing --cpe or --product", []string{"--db", db, "query"}, exitUsage, "--cpe or --product"},
+		{"missing query mode", []string{"--db", db, "query"}, exitUsage, "give exactly one of --cpe"},
 		{"unknown command", []string{"--db", db, "scan"}, exitUsage, "unknown command"},
 		{"unknown db subcommand", []string{"--db", db, "db", "drop"}, exitUsage, "unknown subcommand"},
 		{"missing db subcommand", []string{"--db", db, "db"}, exitUsage, "subcommand required"},
@@ -816,7 +816,7 @@ func TestInfoJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.stdout), &got); err != nil {
 		t.Fatalf("not JSON: %v\n%s", err, r.stdout)
 	}
-	if got.SchemaVersion != "13" || !got.Synthetic || got.CVEs != 13 || got.CVEsWithoutCPE != 1 ||
+	if got.SchemaVersion != "14" || !got.Synthetic || got.CVEs != 13 || got.CVEsWithoutCPE != 1 ||
 		got.DataAgeDays == nil || got.AgeFrom != "created_at" || got.Metadata["dataset"] == "" {
 		t.Errorf("info json: %+v", got)
 	}

@@ -32,7 +32,7 @@ const (
 	kevURL           = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 	kevFile          = "known_exploited_vulnerabilities.json"
 	firstFeedYear    = 2002
-	maxDownloadBytes = 1 << 30
+	maxDownloadBytes = 2 << 30
 	fetchRetries     = 4
 
 	// Connection-phase timeouts bound how long a dead or hung connection can
@@ -56,18 +56,21 @@ type Meta struct {
 // Fetcher downloads source data. The zero value is not usable; call
 // NewFetcher. Fields are exported so tests can retarget it at a local server.
 type Fetcher struct {
-	FeedBase     string
-	KEVURL       string
-	OSVBase      string
-	WappBase     string
-	EPSSURL      string
-	MSFURL       string
-	EDBURL       string
-	NucleiURL    string
-	Allowed      map[string]bool
-	Client       *http.Client
-	UserAgent    string
-	RetryBackoff func(attempt int) time.Duration
+	FeedBase      string
+	KEVURL        string
+	OSVBase       string
+	WappBase      string
+	EPSSURL       string
+	MSFURL        string
+	EDBURL        string
+	NucleiURL     string
+	GitHubPoCURL  string
+	EOLURL        string
+	CVEListAPIURL string
+	Allowed       map[string]bool
+	Client        *http.Client
+	UserAgent     string
+	RetryBackoff  func(attempt int) time.Duration
 	// StallTimeout aborts an attempt when no bytes arrive for this long; a
 	// download that keeps making progress is never cut off. Zero uses the
 	// stallTimeout default.
@@ -98,8 +101,13 @@ func NewFetcher(ua string, log func(string, ...any)) *Fetcher {
 	return &Fetcher{
 		FeedBase: nvdFeedBase,
 		KEVURL:   kevURL,
-		Allowed: map[string]bool{"nvd.nist.gov": true, "www.cisa.gov": true, "osv-vulnerabilities.storage.googleapis.com": true,
-			"raw.githubusercontent.com": true, "epss.cyentia.com": true, "epss.empiricalsecurity.com": true, "gitlab.com": true},
+		Allowed: map[string]bool{
+			"nvd.nist.gov": true, "www.cisa.gov": true, "osv-vulnerabilities.storage.googleapis.com": true,
+			"raw.githubusercontent.com": true, "epss.cyentia.com": true, "epss.empiricalsecurity.com": true,
+			"gitlab.com": true, "endoflife.date": true, "codeload.github.com": true,
+			"api.github.com": true, "github.com": true, "objects.githubusercontent.com": true,
+			"release-assets.githubusercontent.com": true,
+		},
 		Client:       &http.Client{Transport: tr},
 		UserAgent:    ua,
 		RetryBackoff: func(attempt int) time.Duration { return time.Duration(1<<attempt) * time.Second },
@@ -164,6 +172,12 @@ func (f *Fetcher) try(raw, part string) error {
 		return err
 	}
 	req.Header.Set("User-Agent", f.UserAgent)
+	if req.URL.Hostname() == "api.github.com" {
+		req.Header.Set("Accept", "application/vnd.github+json")
+		if tok := firstNonEmpty(os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_TOKEN")); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
 	resp, err := f.Client.Do(req)
 	if err != nil {
 		return err
@@ -418,6 +432,12 @@ func (f *Fetcher) osvMD5(raw string) (string, error) {
 		return "", err
 	}
 	req.Header.Set("User-Agent", f.UserAgent)
+	if req.URL.Hostname() == "api.github.com" {
+		req.Header.Set("Accept", "application/vnd.github+json")
+		if tok := firstNonEmpty(os.Getenv("GH_TOKEN"), os.Getenv("GITHUB_TOKEN")); tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+	}
 	resp, err := f.Client.Do(req)
 	if err != nil {
 		return "", err
@@ -528,12 +548,19 @@ func LocalEPSS(dir string) string {
 }
 
 const (
-	msfFile    = "modules_metadata_base.json"
-	msfURL     = "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/" + msfFile
-	edbFile    = "files_exploits.csv"
-	edbURL     = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/" + edbFile
-	nucleiFile = "nuclei-cves.json"
-	nucleiURL  = "https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/cves.json"
+	msfFile       = "modules_metadata_base.json"
+	msfURL        = "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/" + msfFile
+	edbFile       = "files_exploits.csv"
+	edbURL        = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/" + edbFile
+	nucleiFile    = "nuclei-cves.json"
+	nucleiURL     = "https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/cves.json"
+	ghPoCFile     = "poc-in-github-master.zip"
+	ghPoCURL      = "https://codeload.github.com/nomi-sec/PoC-in-GitHub/zip/refs/heads/master"
+	eolFile       = "endoflife-products-full.json"
+	eolURL        = "https://endoflife.date/api/v1/products/full"
+	cvelistAPIURL = "https://api.github.com/repos/CVEProject/cvelistV5/releases/latest"
+	cvelistFile   = "cvelistV5-midnight.zip.zip"
+	cvelistMeta   = "cvelistV5-midnight.meta.json"
 )
 
 // SyncMetasploit downloads Metasploit's module metadata (BSD-3-Clause) into
@@ -555,6 +582,74 @@ func (f *Fetcher) SyncNuclei(cache string) (string, error) {
 	return f.syncFile(cache, nucleiFile, firstNonEmpty(f.NucleiURL, nucleiURL), "Nuclei CVE template index")
 }
 
+// SyncGitHubPoCs downloads the nomi-sec/PoC-in-GitHub master zip into cache.
+func (f *Fetcher) SyncGitHubPoCs(cache string) (string, error) {
+	return f.syncFile(cache, ghPoCFile, firstNonEmpty(f.GitHubPoCURL, ghPoCURL), "PoC-in-GitHub archive")
+}
+
+// SyncProductEOL downloads the endoflife.date full product catalog JSON.
+func (f *Fetcher) SyncProductEOL(cache string) (string, error) {
+	return f.syncFile(cache, eolFile, firstNonEmpty(f.EOLURL, eolURL), "endoflife.date product catalog")
+}
+
+// SyncCVEListV5 resolves the latest CVEProject/cvelistV5 midnight release zip
+// via the GitHub Releases API and caches it by asset name (so repeated runs on
+// the same day skip re-downloading ~700 MB).
+func (f *Fetcher) SyncCVEListV5(cache string) (zipPath, releaseTag string, err error) {
+	if err := os.MkdirAll(cache, 0o755); err != nil {
+		return "", "", err
+	}
+	apiURL := firstNonEmpty(f.CVEListAPIURL, cvelistAPIURL)
+	relFile := filepath.Join(cache, "cvelistV5-release.json")
+	if err := f.download(apiURL, relFile); err != nil {
+		return "", "", err
+	}
+	data, err := os.ReadFile(relFile)
+	if err != nil {
+		return "", "", err
+	}
+	var rel struct {
+		TagName string `json:"tag_name"`
+		Assets  []struct {
+			Name               string `json:"name"`
+			BrowserDownloadURL string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := jsonUnmarshal(data, &rel); err != nil {
+		return "", "", fmt.Errorf("cvelistV5 release json: %w", err)
+	}
+	var assetName, assetURL string
+	for _, a := range rel.Assets {
+		if strings.HasSuffix(a.Name, "_all_CVEs_at_midnight.zip.zip") {
+			assetName, assetURL = a.Name, a.BrowserDownloadURL
+			break
+		}
+	}
+	if assetURL == "" {
+		return "", "", fmt.Errorf("cvelistV5 latest release %q has no *_all_CVEs_at_midnight.zip.zip asset", rel.TagName)
+	}
+	dest := filepath.Join(cache, cvelistFile)
+	metaPath := filepath.Join(cache, cvelistMeta)
+	var cached struct {
+		Asset string `json:"asset"`
+		Tag   string `json:"tag"`
+	}
+	if b, err := os.ReadFile(metaPath); err == nil {
+		_ = jsonUnmarshal(b, &cached)
+	}
+	if cached.Asset == assetName && fileExists(dest) {
+		f.Log("  CVEListV5 %s: unchanged (%s)", assetName, rel.TagName)
+		return dest, rel.TagName, nil
+	}
+	f.Log("  CVEListV5 %s: downloading", assetName)
+	if err := f.download(assetURL, dest); err != nil {
+		return "", "", err
+	}
+	metaBytes, _ := jsonMarshal(map[string]string{"asset": assetName, "tag": rel.TagName})
+	_ = os.WriteFile(metaPath, metaBytes, 0o644)
+	return dest, rel.TagName, nil
+}
+
 func (f *Fetcher) syncFile(cache, name, url, what string) (string, error) {
 	if err := os.MkdirAll(cache, 0o755); err != nil {
 		return "", err
@@ -567,11 +662,15 @@ func (f *Fetcher) syncFile(cache, name, url, what string) (string, error) {
 	return dest, nil
 }
 
-// LocalMetasploit / LocalExploitDB / LocalNuclei return the source path in dir
-// if present, else "" (each source is optional on the offline path).
+// LocalMetasploit / LocalExploitDB / LocalNuclei / LocalGitHubPoCs /
+// LocalProductEOL / LocalCVEListV5 return the cached source path in dir if
+// present, else "" (each source is optional on the offline path).
 func LocalMetasploit(dir string) string { return localIfExists(filepath.Join(dir, msfFile)) }
 func LocalExploitDB(dir string) string  { return localIfExists(filepath.Join(dir, edbFile)) }
 func LocalNuclei(dir string) string     { return localIfExists(filepath.Join(dir, nucleiFile)) }
+func LocalGitHubPoCs(dir string) string { return localIfExists(filepath.Join(dir, ghPoCFile)) }
+func LocalProductEOL(dir string) string { return localIfExists(filepath.Join(dir, eolFile)) }
+func LocalCVEListV5(dir string) string  { return localIfExists(filepath.Join(dir, cvelistFile)) }
 
 func localIfExists(p string) string {
 	if fileExists(p) {

@@ -29,6 +29,7 @@ and answers queries (`bunyip query` / `nmap` / `ingest`, on the offline side).
 - Design rationale: [`DESIGN.md`](DESIGN.md)
 - Data-source coverage and decisions: [`docs/data-sources.md`](docs/data-sources.md)
 - Build → signed bundle → offline import: [`docs/deployment.md`](docs/deployment.md)
+- Wayfinder v2 integration & v0.4/v0.5 reference: [`docs/wayfinder-integration.md`](docs/wayfinder-integration.md)
 
 ## What it is not
 
@@ -222,10 +223,15 @@ make real-db                                    # same thing, caching sources in
 - the **FIRST EPSS** daily snapshot (exploitation-probability scores). Skip it
   with `--no-epss`, or point `--epss FILE` at a local snapshot;
 - exploit/PoC references from **Metasploit** module metadata, the
-  **Exploit-DB** index, and **ProjectDiscovery Nuclei Templates** (`cves.json`,
-  references and metadata only — never exploit code). Skip them with
-  `--no-exploits`, or point `--metasploit FILE` / `--exploitdb FILE` /
-  `--nuclei FILE` at local copies.
+  **Exploit-DB** index, **ProjectDiscovery Nuclei Templates** (`cves.json`), and
+  **nomi-sec/PoC-in-GitHub** (references and metadata only — never exploit
+  code). Skip them with `--no-exploits` / `--no-github-pocs`, or point
+  `--metasploit` / `--exploitdb` / `--nuclei` / `--github-pocs` at local copies;
+- **endoflife.date** product release-cycle EOL data (`--no-eol` to skip);
+- **CVEListV5** (`CVEProject/cvelistV5`) fallback applicability rules for CVEs
+  where NVD provides no CPE configurations (`--no-cvelistv5` to skip);
+- **OSV.dev** package-ecosystem advisories (`npm`, `PyPI`, `Packagist`, `Go`,
+  `Maven`; `--no-osv-packages` to skip).
 
 Curated first-party data (aliases, the distro package map and release
 lifecycle, Windows builds, product names, HTTP app fingerprints) is embedded in
@@ -312,7 +318,11 @@ this data is loaded.
 bunyip query --cpe 'cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*'
 bunyip query --cpe 'cpe:/a:apache:http_server:2.4.49' --format json   # Nmap-style CPE 2.2
 bunyip query --product 'SAP NetWeaver' --version '7.50' --format json # resolve product name -> CPE(s)
-bunyip cve CVE-2021-41773 --format json                               # offline CVE + KEV + EPSS + exploits
+bunyip query --ecosystem npm --package lodash --version 4.17.20       # OSV package advisory lookup
+bunyip resolve 'F5 BIG-IP' --format json                              # inspect normalized CPE resolution
+bunyip cve CVE-2021-41773 --format json                               # offline CVE + KEV + EPSS + triage + exploits
+bunyip ingest --from nuclei --format json nuclei.jsonl                # enrich Nuclei CVE hits offline
+bunyip ingest --from packages --format json package.json              # assess dependencies / CycloneDX SBOM
 bunyip --debug query --cpe 'cpe:/a:openbsd:openssh:8.9p1'             # explain every rule, on stderr
 ```
 
@@ -571,6 +581,9 @@ this source tree. With gratitude to the maintainers of these datasets:
 | [**Metasploit Framework**](https://github.com/rapid7/metasploit-framework) | Exploit-module references per CVE | BSD-3-Clause; module metadata only, no code |
 | [**Exploit-DB**](https://gitlab.com/exploit-database/exploitdb) | Public exploit/PoC references and metadata per CVE | GPL-2.0; the index is read at build time and **not** shipped |
 | [**Nuclei Templates**](https://github.com/projectdiscovery/nuclei-templates) | CVE detection template references and metadata (`cves.json`) | MIT; fetched at build time, metadata only |
+| [**PoC-in-GitHub**](https://github.com/nomi-sec/PoC-in-GitHub) | Curated GitHub PoC repository references and star counts | Fetched at build time, references/metadata only |
+| [**endoflife.date**](https://endoflife.date) | Product release-cycle EOL dates (290+ CPE-mapped products) | MIT / CC-BY-SA; fetched at build time |
+| [**CVEListV5**](https://github.com/CVEProject/cvelistV5) | Fallback applicability for NVD CVEs lacking CPE configurations | CVE Terms of Use; fetched at build time |
 | [**OSV.dev**](https://osv.dev) distribution exports (Ubuntu, Debian, Red Hat, Rocky, AlmaLinux) | Distribution backport / fix verdicts | Each advisory under its upstream distribution's license |
 | [**webappanalyzer**](https://github.com/enthec/webappanalyzer) | Web technology → CPE map (`http_tech`), for `bunyip ingest` | **GPL-3.0** — the derived map is generated at build time and is **not** shipped in this repo (gitignored) |
 | [**Nmap**](https://nmap.org) service-probe database | `review-products` candidate proposals (curation only) | Read from the local Nmap install; not redistributed |

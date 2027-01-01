@@ -16,13 +16,14 @@ const versionIndex = 3
 // RuleEvaluation is the outcome of checking one match rule against the
 // supplied CPE.
 type RuleEvaluation struct {
-	RuleID   int64          `json:"rule_id"`
-	CVEID    string         `json:"cve"`
-	Criteria string         `json:"criteria"`
-	Range    string         `json:"version_range,omitempty"` // empty when the rule has no bounds
-	Bounds   version.Range  `json:"-"`
-	Status   version.Status `json:"status"`
-	Reason   string         `json:"reason"`
+	RuleID     int64          `json:"rule_id"`
+	CVEID      string         `json:"cve"`
+	Criteria   string         `json:"criteria"`
+	Range      string         `json:"version_range,omitempty"` // empty when the rule has no bounds
+	RuleSource string         `json:"rule_source,omitempty"`
+	Bounds     version.Range  `json:"-"`
+	Status     version.Status `json:"status"`
+	Reason     string         `json:"reason"`
 	// Conditional is set when the rule only applies together with other
 	// configuration conditions (e.g. "running on Windows") that a single
 	// supplied CPE cannot satisfy or refute.
@@ -63,9 +64,10 @@ func EvaluateRule(cmp version.Comparator, supplied cpe.CPE, rule database.MatchR
 // evaluating many rules parse each distinct criteria string once).
 func evaluateParsed(cmp version.Comparator, supplied cpe.CPE, rule database.MatchRule, crit cpe.CPE, parseErr error) RuleEvaluation {
 	ev := RuleEvaluation{
-		RuleID:   rule.ID,
-		CVEID:    rule.CVEID,
-		Criteria: rule.Criteria,
+		RuleID:     rule.ID,
+		CVEID:      rule.CVEID,
+		Criteria:   rule.Criteria,
+		RuleSource: rule.RuleSource,
 	}
 	ev.Bounds = rule.Range
 	if !rule.Range.IsEmpty() {

@@ -170,24 +170,39 @@ func (e *Engine) ResolveDistro(ctx context.Context, cands []identity.Candidate, 
 
 // Result is the full outcome of one query.
 type Result struct {
-	Input                 string           `json:"input"`
-	NormalizedCPE         string           `json:"normalized_cpe"`
-	Part                  string           `json:"part"`
-	Vendor                string           `json:"vendor"`
-	Product               string           `json:"product"`
-	Version               string           `json:"version"`
-	IdentityConfidence    Confidence       `json:"identity_confidence"`
-	Comparator            string           `json:"comparator"`
-	Identities            []IdentityResult `json:"identities"`
-	CandidateRules        int              `json:"candidate_rules"`
-	MatchCount            int              `json:"match_count"`                       // version MATCH, excluding distro-FIXED
-	UnknownCount          int              `json:"unknown_count"`                     // version UNKNOWN, excluding distro-FIXED
-	DistroFixedCount      int              `json:"distro_fixed_count"`                // fixed in the distribution package
-	PlatformExcludedCount int              `json:"platform_excluded_count,omitempty"` // only on platforms the host does not run
-	Distro                *distro.Context  `json:"distro,omitempty"`
-	Vulnerabilities       []Vulnerability  `json:"vulnerabilities"`
-	Warnings              []string         `json:"warnings"`
-	Evaluations           []RuleEvaluation `json:"-"` // every rule, for --debug
+	Input                 string            `json:"input"`
+	NormalizedCPE         string            `json:"normalized_cpe"`
+	Part                  string            `json:"part"`
+	Vendor                string            `json:"vendor"`
+	Product               string            `json:"product"`
+	Version               string            `json:"version"`
+	IdentityConfidence    Confidence        `json:"identity_confidence"`
+	Comparator            string            `json:"comparator"`
+	Identities            []IdentityResult  `json:"identities"`
+	CandidateRules        int               `json:"candidate_rules"`
+	MatchCount            int               `json:"match_count"`                       // version MATCH, excluding distro-FIXED
+	UnknownCount          int               `json:"unknown_count"`                     // version UNKNOWN, excluding distro-FIXED
+	DistroFixedCount      int               `json:"distro_fixed_count"`                // fixed in the distribution package
+	PlatformExcludedCount int               `json:"platform_excluded_count,omitempty"` // only on platforms the host does not run
+	Distro                *distro.Context   `json:"distro,omitempty"`
+	ProductEOL            *ProductEOLStatus `json:"product_eol,omitempty"`
+	Vulnerabilities       []Vulnerability   `json:"vulnerabilities"`
+	Warnings              []string          `json:"warnings"`
+	Evaluations           []RuleEvaluation  `json:"-"` // every rule, for --debug
+}
+
+// ProductEOLStatus reports whether the queried product version falls in a
+// tracked release cycle from endoflife.date.
+type ProductEOLStatus struct {
+	Cycle       string `json:"cycle"`
+	ProductSlug string `json:"product_slug,omitempty"`
+	Label       string `json:"label,omitempty"`
+	ReleaseDate string `json:"release_date,omitempty"`
+	EOL         string `json:"eol,omitempty"`
+	IsEOL       bool   `json:"is_eol"`
+	IsLTS       bool   `json:"is_lts"`
+	Latest      string `json:"latest,omitempty"`
+	Source      string `json:"source,omitempty"`
 }
 
 // IdentityResult describes one candidate identity that was looked up.
@@ -222,6 +237,12 @@ type Vulnerability struct {
 	EPSSPercentile  *float64        `json:"epss_percentile"`
 	Priority        Priority        `json:"priority"`
 	PriorityReason  string          `json:"priority_reason"`
+	AttackVector    string          `json:"attack_vector,omitempty"`
+	AuthRequired    string          `json:"auth_required,omitempty"`
+	UserInteraction string          `json:"user_interaction,omitempty"`
+	RemoteUnauth    bool            `json:"remote_unauth,omitempty"`
+	AttackClass     []string        `json:"attack_class,omitempty"`
+	ExploitMaturity string          `json:"exploit_maturity,omitempty"`
 	MatchConfidence Confidence      `json:"match_confidence"`
 	MatchedCPE      string          `json:"matched_cpe"`
 	VersionStatus   version.Status  `json:"version_status"`
@@ -248,10 +269,11 @@ type Evidence struct {
 
 // MatchedRule is a rule that contributed to a vulnerability result.
 type MatchedRule struct {
-	Criteria string         `json:"criteria"`
-	Range    string         `json:"version_range,omitempty"`
-	Status   version.Status `json:"status"`
-	Reason   string         `json:"reason"`
+	Criteria   string         `json:"criteria"`
+	Range      string         `json:"version_range,omitempty"`
+	Status     version.Status `json:"status"`
+	Reason     string         `json:"reason"`
+	RuleSource string         `json:"rule_source,omitempty"`
 }
 
 // QueryCPE runs a query for a supplied CPE string (2.2 or 2.3 binding),
@@ -330,6 +352,16 @@ func (e *Engine) Query(ctx context.Context, cands []identity.Candidate, in *Dist
 	}
 	if err := e.applyDistro(ctx, res, cands, in); err != nil {
 		return nil, err
+	}
+	if eol, err := e.lookupProductEOL(ctx, cands); err == nil && eol != nil {
+		res.ProductEOL = eol
+		if eol.IsEOL {
+			note := fmt.Sprintf("Product end of life: %s %s reached EOL", eol.Label, eol.Cycle)
+			if eol.EOL != "" {
+				note += " on " + eol.EOL
+			}
+			res.Warnings = append(res.Warnings, note+".")
+		}
 	}
 	res.count()
 	sortVulnerabilities(res.Vulnerabilities)
@@ -442,8 +474,12 @@ func (e *Engine) enrichAll(ctx context.Context, vs []Vulnerability) error {
 	if err != nil {
 		return err
 	}
+	triage, err := e.Store.CVETriage(ctx, ids)
+	if err != nil {
+		return err
+	}
 	for i := range vs {
-		enrich(&vs[i], cves[vs[i].CVE], kev, exploits[vs[i].CVE], epss)
+		enrich(&vs[i], cves[vs[i].CVE], kev, exploits[vs[i].CVE], epss, triage[vs[i].CVE])
 	}
 	return nil
 }
@@ -529,10 +565,20 @@ func aggregate(id string, evs []RuleEvaluation) Vulnerability {
 		return a.order < b.order
 	})
 
+	conf := chosen[0].Confidence
+	// Rules synthesized from CVEListV5 CNA affected[] blocks are lower trust
+	// than NVD CPE rules; cap confidence at MEDIUM (ADP at HIGH) so callers
+	// can distinguish fallback matches from NVD matches.
+	if chosen[0].RuleSource == "cvelistv5-cna" && identity.Rank(conf) > identity.Rank(Medium) {
+		conf = Medium
+	} else if chosen[0].RuleSource == "cvelistv5-adp" && identity.Rank(conf) > identity.Rank(High) {
+		conf = High
+	}
+
 	v := Vulnerability{
 		CVE:             id,
 		VersionStatus:   status,
-		MatchConfidence: chosen[0].Confidence,
+		MatchConfidence: conf,
 		MatchedCPE:      chosen[0].IdentityCPE,
 		Applicability:   Unconditional,
 		ExploitSources:  []string{},
@@ -543,7 +589,11 @@ func aggregate(id string, evs []RuleEvaluation) Vulnerability {
 		v.Warnings = append(v.Warnings, "Conditional: "+chosen[0].ConditionNote+".")
 	}
 	for _, ev := range chosen {
-		v.MatchedRules = append(v.MatchedRules, MatchedRule{ev.Criteria, ev.Range, ev.Status, ev.Reason})
+		rs := ev.RuleSource
+		if rs == "nvd" {
+			rs = "" // omit default for compact JSON
+		}
+		v.MatchedRules = append(v.MatchedRules, MatchedRule{ev.Criteria, ev.Range, ev.Status, ev.Reason, rs})
 	}
 	v.MatchReason = matchReason(chosen[0])
 	return v
@@ -572,11 +622,19 @@ func describeMatch(reason string) string {
 	return reason
 }
 
-func enrich(v *Vulnerability, c database.CVE, kev map[string]database.KEVEntry, evidence []database.ExploitEvidence, epss map[string]database.EPSSEntry) {
+func enrich(v *Vulnerability, c database.CVE, kev map[string]database.KEVEntry, evidence []database.ExploitEvidence, epss map[string]database.EPSSEntry, tr database.CVETriage) {
 	v.Description = c.Description
 	v.Severity = c.Severity
 	v.CWE = c.CWE
 	v.PublishedAt = c.PublishedAt
+	if tr.CVEID != "" {
+		v.AttackVector = tr.AttackVector
+		v.AuthRequired = tr.AuthRequired
+		v.UserInteraction = tr.UserInteraction
+		v.RemoteUnauth = tr.RemoteUnauth
+		v.AttackClass = tr.AttackClass
+		v.ExploitMaturity = tr.ExploitMaturity
+	}
 	if c.CVSSv3Score.Valid {
 		v.CVSSv3Score = &c.CVSSv3Score.Float64
 	}
@@ -637,11 +695,54 @@ func exploitSourceRank(source string) int {
 		return 1
 	case "exploit-db":
 		return 2
-	case "nvd-reference":
-		return 4
-	default:
+	case "github-poc":
 		return 3
+	case "nvd-reference":
+		return 5
+	default:
+		return 4
 	}
+}
+
+func (e *Engine) lookupProductEOL(ctx context.Context, cands []identity.Candidate) (*ProductEOLStatus, error) {
+	if len(cands) == 0 || !cpe.IsSpecific(cands[0].CPE.Version) {
+		return nil, nil
+	}
+	ver := cpe.Unescape(cands[0].CPE.Version)
+	for _, cand := range cands {
+		cycles, err := e.Store.ProductEOL(ctx, cand.CPE.Part, cand.CPE.Vendor, cand.CPE.Product)
+		if err != nil || len(cycles) == 0 {
+			continue
+		}
+		best := matchEOLCycle(ver, cycles)
+		if best != nil {
+			return &ProductEOLStatus{
+				Cycle: best.Cycle, ProductSlug: best.ProductSlug, Label: best.Label,
+				ReleaseDate: best.ReleaseDate, EOL: best.EOL, IsEOL: best.IsEOL,
+				IsLTS: best.IsLTS, Latest: best.Latest, Source: best.Source,
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
+// matchEOLCycle picks the most specific release cycle matching ver (e.g.
+// "8.2.7" matches "8.2" over "8", and "2.4.49" matches "2.4").
+func matchEOLCycle(ver string, cycles []database.ProductEOL) *database.ProductEOL {
+	ver = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ver)), "v")
+	var best *database.ProductEOL
+	for i := range cycles {
+		c := strings.ToLower(strings.TrimSpace(cycles[i].Cycle))
+		if c == "" {
+			continue
+		}
+		if ver == c || strings.HasPrefix(ver, c+".") || strings.HasPrefix(ver, c+"-") {
+			if best == nil || len(c) > len(best.Cycle) {
+				best = &cycles[i]
+			}
+		}
+	}
+	return best
 }
 
 // sortVulnerabilities applies the transparent priority policy:

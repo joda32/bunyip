@@ -28,6 +28,16 @@ in this repository):
 - ProjectDiscovery Nuclei Templates CVE index
   (https://github.com/projectdiscovery/nuclei-templates) — MIT; template
   references and metadata only, fetched at build time.
+- nomi-sec/PoC-in-GitHub (https://github.com/nomi-sec/PoC-in-GitHub) —
+  curated GitHub PoC repository references and metadata only, fetched at build
+  time.
+- endoflife.date (https://endoflife.date) — product release-cycle EOL metadata,
+  fetched at build time.
+- CVEProject/cvelistV5 (https://github.com/CVEProject/cvelistV5) — CVE List V5
+  fallback applicability data for NVD records lacking CPE configurations,
+  fetched at build time.
+- OSV.dev package ecosystem advisories (npm, PyPI, Packagist, Go, Maven) —
+  under their respective upstream licenses, fetched at build time.
 
 Nmap's service-probe database, when used by `bunyip-update review-products`,
 is read from the local Nmap installation and is not redistributed here.

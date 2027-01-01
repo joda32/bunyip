@@ -32,6 +32,55 @@ type Fixture struct {
 	ProductNames    []FixtureProductName    `json:"product_names"`
 	HTTPApps        []FixtureHTTPApp        `json:"http_apps"`
 	HTTPTech        []FixtureHTTPTech       `json:"http_tech"`
+	CVETriage       []FixtureCVETriage      `json:"cve_triage"`
+	ProductEOL      []FixtureProductEOL     `json:"product_eol"`
+	ProductIndex    []FixtureProductIndex   `json:"product_index"`
+	OSVPackages     []FixtureOSVPackage     `json:"osv_packages"`
+}
+
+type FixtureCVETriage struct {
+	CVEID           string `json:"cve_id"`
+	AttackVector    string `json:"attack_vector"`
+	AuthRequired    string `json:"auth_required"`
+	UserInteraction string `json:"user_interaction"`
+	RemoteUnauth    bool   `json:"remote_unauth"`
+	AttackClass     string `json:"attack_class"`
+	ExploitMaturity string `json:"exploit_maturity"`
+}
+
+type FixtureProductEOL struct {
+	Part        string `json:"part"`
+	Vendor      string `json:"vendor"`
+	Product     string `json:"product"`
+	Cycle       string `json:"cycle"`
+	ProductSlug string `json:"product_slug"`
+	Label       string `json:"label"`
+	ReleaseDate string `json:"release_date"`
+	EOL         string `json:"eol"`
+	IsEOL       bool   `json:"is_eol"`
+	IsLTS       bool   `json:"is_lts"`
+	Latest      string `json:"latest"`
+}
+
+type FixtureProductIndex struct {
+	NormName    string `json:"norm_name"`
+	DisplayName string `json:"display_name"`
+	Part        string `json:"part"`
+	Vendor      string `json:"vendor"`
+	Product     string `json:"product"`
+	Confidence  string `json:"confidence"`
+}
+
+type FixtureOSVPackage struct {
+	AdvisoryID   string `json:"advisory_id"`
+	CVEID        string `json:"cve_id"`
+	Ecosystem    string `json:"ecosystem"`
+	Package      string `json:"package"`
+	Introduced   string `json:"introduced"`
+	Fixed        string `json:"fixed"`
+	LastAffected string `json:"last_affected"`
+	Severity     string `json:"severity"`
+	Summary      string `json:"summary"`
 }
 
 // FixtureHTTPTech is one http_tech row.
@@ -295,6 +344,50 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'fixture')`,
 INSERT INTO http_tech (name, vendor, product, source) VALUES (?, ?, ?, 'fixture')`,
 			t.Name, t.Vendor, t.Product); err != nil {
 			return fmt.Errorf("http tech %q: %w", t.Name, err)
+		}
+	}
+	for _, tr := range f.CVETriage {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO cve_triage (cve_id, attack_vector, auth_required, user_interaction, remote_unauth, attack_class, exploit_maturity)
+VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			tr.CVEID, tr.AttackVector, tr.AuthRequired, tr.UserInteraction, tr.RemoteUnauth, tr.AttackClass, tr.ExploitMaturity); err != nil {
+			return fmt.Errorf("cve_triage %q: %w", tr.CVEID, err)
+		}
+	}
+	for _, p := range f.ProductEOL {
+		part := p.Part
+		if part == "" {
+			part = "a"
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO product_eol (cpe_part, cpe_vendor, cpe_product, cycle, product_slug, label, release_date, eol, is_eol, is_lts, latest, source)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fixture')`,
+			part, p.Vendor, p.Product, p.Cycle, p.ProductSlug, p.Label, p.ReleaseDate, p.EOL, p.IsEOL, p.IsLTS, p.Latest); err != nil {
+			return fmt.Errorf("product_eol %s:%s %s: %w", p.Vendor, p.Product, p.Cycle, err)
+		}
+	}
+	for _, idx := range f.ProductIndex {
+		part, conf := idx.Part, idx.Confidence
+		if part == "" {
+			part = "a"
+		}
+		if conf == "" {
+			conf = "HIGH"
+		}
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO product_index (norm_name, display_name, cpe_part, cpe_vendor, cpe_product, confidence, source)
+VALUES (?, ?, ?, ?, ?, ?, 'fixture')`,
+			idx.NormName, idx.DisplayName, part, idx.Vendor, idx.Product, conf); err != nil {
+			return fmt.Errorf("product_index %q: %w", idx.NormName, err)
+		}
+	}
+	for _, o := range f.OSVPackages {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO osv_packages (advisory_id, cve_id, ecosystem, package, introduced, fixed, last_affected, severity, summary)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			o.AdvisoryID, o.CVEID, strings.ToLower(o.Ecosystem), strings.ToLower(o.Package),
+			o.Introduced, o.Fixed, o.LastAffected, o.Severity, o.Summary); err != nil {
+			return fmt.Errorf("osv_packages %s: %w", o.AdvisoryID, err)
 		}
 	}
 	return tx.Commit()

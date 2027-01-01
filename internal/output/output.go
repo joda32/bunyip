@@ -77,6 +77,21 @@ func WriteText(w io.Writer, r *matcher.Result) error {
 	if d := r.Distro; d != nil {
 		p.f("Distribution:        %s\n", wrap(distroContextLabel(r), 21, 100))
 	}
+	if eol := r.ProductEOL; eol != nil {
+		status := "supported"
+		if eol.IsEOL {
+			status = "END OF LIFE"
+		}
+		line := fmt.Sprintf("%s %s (%s", eol.Label, eol.Cycle, status)
+		if eol.EOL != "" {
+			line += ", EOL " + eol.EOL
+		}
+		if eol.Latest != "" {
+			line += ", latest " + eol.Latest
+		}
+		line += ")"
+		p.f("Product lifecycle:   %s\n", line)
+	}
 	p.f("\n")
 
 	if len(r.Vulnerabilities) == 0 {

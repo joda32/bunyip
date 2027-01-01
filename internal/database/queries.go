@@ -31,6 +31,7 @@ type MatchRule struct {
 	// linux_kernel's).
 	AndNodeSiblings   bool
 	AndConfigSiblings bool
+	RuleSource        string // "nvd", "cvelistv5-adp", "cvelistv5-cna"
 }
 
 // CandidateRules returns vulnerable match rules whose criteria share the
@@ -47,7 +48,7 @@ SELECT m.id, m.cve_id, m.criteria, m.vulnerable,
        COALESCE(m.version_start_including, ''), COALESCE(m.version_start_excluding, ''),
        COALESCE(m.version_end_including, ''),   COALESCE(m.version_end_excluding, ''),
        m.node_id IS NOT NULL, m.node_operator, m.node_negate, m.config_operator,
-       m.and_node_siblings, m.and_config_siblings
+       m.and_node_siblings, m.and_config_siblings, COALESCE(m.rule_source, 'nvd')
 FROM cve_matches m
 WHERE m.criteria_part = ? AND m.criteria_vendor = ? AND m.criteria_product = ?
   AND m.vulnerable = 1 AND (? = '' OR m.version_key IN ('', ?))
@@ -64,7 +65,7 @@ ORDER BY m.cve_id, m.id`
 			&r.Range.StartIncluding, &r.Range.StartExcluding,
 			&r.Range.EndIncluding, &r.Range.EndExcluding,
 			&r.HasNode, &r.NodeOperator, &r.NodeNegate, &r.ConfigOperator,
-			&r.AndNodeSiblings, &r.AndConfigSiblings); err != nil {
+			&r.AndNodeSiblings, &r.AndConfigSiblings, &r.RuleSource); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -689,4 +690,150 @@ func (s *Store) AffectedProductsByCVE(ctx context.Context, ids []string) (map[st
 		})
 	})
 	return out, err
+}
+
+// CVETriage is the deterministic exposure and attack-class summary for one CVE.
+type CVETriage struct {
+	CVEID           string
+	AttackVector    string
+	AuthRequired    string
+	UserInteraction string
+	RemoteUnauth    bool
+	AttackClass     []string
+	ExploitMaturity string
+}
+
+// CVETriage loads deterministic triage rows keyed by CVE ID.
+func (s *Store) CVETriage(ctx context.Context, ids []string) (map[string]CVETriage, error) {
+	out := map[string]CVETriage{}
+	err := forChunks(ids, func(chunk []string) error {
+		q := `SELECT cve_id, attack_vector, auth_required, user_interaction, remote_unauth, attack_class, exploit_maturity
+		      FROM cve_triage WHERE cve_id IN (` + placeholders(len(chunk)) + `)`
+		return s.each(ctx, q, chunk, func(rows *sql.Rows) error {
+			var t CVETriage
+			var cls string
+			if err := rows.Scan(&t.CVEID, &t.AttackVector, &t.AuthRequired, &t.UserInteraction,
+				&t.RemoteUnauth, &cls, &t.ExploitMaturity); err != nil {
+				return err
+			}
+			if cls != "" {
+				t.AttackClass = strings.Split(cls, ",")
+			}
+			out[t.CVEID] = t
+			return nil
+		})
+	})
+	return out, err
+}
+
+// ProductEOL is one release cycle's lifecycle data from product_eol.
+type ProductEOL struct {
+	Part        string
+	Vendor      string
+	Product     string
+	Cycle       string
+	ProductSlug string
+	Label       string
+	ReleaseDate string
+	EOL         string
+	IsEOL       bool
+	IsLTS       bool
+	Latest      string
+	Source      string
+}
+
+// ProductEOL returns all tracked release cycles for a canonical CPE identity.
+func (s *Store) ProductEOL(ctx context.Context, part, vendor, product string) ([]ProductEOL, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT cpe_part, cpe_vendor, cpe_product, cycle, product_slug, label, release_date, eol, is_eol, is_lts, latest, source
+FROM product_eol
+WHERE cpe_part = ? AND cpe_vendor = ? AND cpe_product = ?
+ORDER BY cycle DESC`, part, vendor, product)
+	if err != nil {
+		return nil, wrapQueryErr(err)
+	}
+	defer rows.Close()
+	var out []ProductEOL
+	for rows.Next() {
+		var p ProductEOL
+		if err := rows.Scan(&p.Part, &p.Vendor, &p.Product, &p.Cycle, &p.ProductSlug, &p.Label,
+			&p.ReleaseDate, &p.EOL, &p.IsEOL, &p.IsLTS, &p.Latest, &p.Source); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, wrapQueryErr(rows.Err())
+}
+
+// ProductIndexEntry is one normalized product name -> canonical CPE mapping.
+type ProductIndexEntry struct {
+	NormName    string `json:"norm_name"`
+	DisplayName string `json:"display_name"`
+	Part        string `json:"part"`
+	Vendor      string `json:"vendor"`
+	Product     string `json:"product"`
+	Confidence  string `json:"confidence"`
+	Source      string `json:"source"`
+}
+
+// ResolveProductIndex looks up an exact normalized name in product_index.
+func (s *Store) ResolveProductIndex(ctx context.Context, normName string) ([]ProductIndexEntry, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT norm_name, display_name, cpe_part, cpe_vendor, cpe_product, confidence, source
+FROM product_index
+WHERE norm_name = ?
+ORDER BY CASE confidence WHEN 'HIGH' THEN 0 ELSE 1 END, cpe_vendor, cpe_product`, normName)
+	if err != nil {
+		return nil, wrapQueryErr(err)
+	}
+	defer rows.Close()
+	var out []ProductIndexEntry
+	for rows.Next() {
+		var e ProductIndexEntry
+		if err := rows.Scan(&e.NormName, &e.DisplayName, &e.Part, &e.Vendor, &e.Product, &e.Confidence, &e.Source); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, wrapQueryErr(rows.Err())
+}
+
+// OSVPackageAdvisory is one package-ecosystem vulnerability range from osv_packages.
+type OSVPackageAdvisory struct {
+	ID           int64
+	AdvisoryID   string
+	CVEID        string
+	Ecosystem    string
+	Package      string
+	Introduced   string
+	Fixed        string
+	LastAffected string
+	Severity     string
+	Summary      string
+	ModifiedAt   string
+}
+
+// OSVPackageAdvisories returns all OSV advisories for an ecosystem + package
+// (both normalized lower-case).
+func (s *Store) OSVPackageAdvisories(ctx context.Context, ecosystem, pkg string) ([]OSVPackageAdvisory, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, advisory_id, cve_id, ecosystem, package, introduced, fixed, last_affected,
+       severity, summary, COALESCE(modified_at, '')
+FROM osv_packages
+WHERE ecosystem = ? AND package = ?
+ORDER BY advisory_id, id`, strings.ToLower(ecosystem), strings.ToLower(pkg))
+	if err != nil {
+		return nil, wrapQueryErr(err)
+	}
+	defer rows.Close()
+	var out []OSVPackageAdvisory
+	for rows.Next() {
+		var a OSVPackageAdvisory
+		if err := rows.Scan(&a.ID, &a.AdvisoryID, &a.CVEID, &a.Ecosystem, &a.Package,
+			&a.Introduced, &a.Fixed, &a.LastAffected, &a.Severity, &a.Summary, &a.ModifiedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, wrapQueryErr(rows.Err())
 }

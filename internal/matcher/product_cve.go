@@ -65,6 +65,12 @@ type CVERecord struct {
 	ExploitEvidence      []Evidence                 `json:"exploit_evidence"`
 	Priority             Priority                   `json:"priority,omitempty"`
 	PriorityReason       string                     `json:"priority_reason,omitempty"`
+	AttackVector         string                     `json:"attack_vector,omitempty"`
+	AuthRequired         string                     `json:"auth_required,omitempty"`
+	UserInteraction      string                     `json:"user_interaction,omitempty"`
+	RemoteUnauth         bool                       `json:"remote_unauth,omitempty"`
+	AttackClass          []string                   `json:"attack_class,omitempty"`
+	ExploitMaturity      string                     `json:"exploit_maturity,omitempty"`
 	DistroAdvisories     []DistroAdvisorySummary    `json:"distro_advisories,omitempty"`
 	AffectedProducts     []database.AffectedProduct `json:"affected_products,omitempty"`
 }
@@ -111,6 +117,10 @@ func (e *Engine) LookupCVEs(ctx context.Context, rawIDs []string, withProducts b
 		return nil, err
 	}
 	distros, err := e.Store.DistroAdvisoriesByCVE(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	triage, err := e.Store.CVETriage(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +213,14 @@ func (e *Engine) LookupCVEs(ctx context.Context, rawIDs []string, withProducts b
 		}
 		assignPriority(&tmp)
 		rec.Priority, rec.PriorityReason = tmp.Priority, tmp.PriorityReason
+		if tr, ok := triage[id]; ok {
+			rec.AttackVector = tr.AttackVector
+			rec.AuthRequired = tr.AuthRequired
+			rec.UserInteraction = tr.UserInteraction
+			rec.RemoteUnauth = tr.RemoteUnauth
+			rec.AttackClass = tr.AttackClass
+			rec.ExploitMaturity = tr.ExploitMaturity
+		}
 
 		for _, d := range distros[id] {
 			rec.DistroAdvisories = append(rec.DistroAdvisories, DistroAdvisorySummary{
@@ -296,13 +314,21 @@ func (e *Engine) resolveProductCandidates(ctx context.Context, vendor, product, 
 		return base, nil
 	}
 
+	// 1b. Fast O(1) indexed lookup in product_index (populated at build time).
+	normProd := normalizeProductKey(product)
+	if idxEntries, err := e.Store.ResolveProductIndex(ctx, normProd); err == nil && len(idxEntries) > 0 {
+		for _, r := range idxEntries {
+			addCPE(r.Vendor, r.Product, identity.Confidence(r.Confidence), "product-index:"+r.Source,
+				fmt.Sprintf("Product name %q resolved via product_index -> %s:%s", product, r.Vendor, r.Product))
+		}
+	}
+
 	// 2. Match against http_tech (exact case-insensitive first, then normalized token).
 	techRows, err := e.Store.HTTPTech(ctx)
 	if err != nil {
 		return nil, err
 	}
 	lowerProd := strings.ToLower(product)
-	normProd := normalizeProductKey(product)
 	var exactTech, normTech []database.HTTPTechEntry
 	for _, r := range techRows {
 		if strings.ToLower(r.Name) == lowerProd {
@@ -391,4 +417,43 @@ func normalizeProductKey(s string) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "_")
+}
+
+// ResolvedProduct is one candidate returned by `bunyip resolve`.
+type ResolvedProduct struct {
+	Part       string              `json:"part"`
+	Vendor     string              `json:"vendor"`
+	Product    string              `json:"product"`
+	CPE        string              `json:"cpe"`
+	Confidence identity.Confidence `json:"confidence"`
+	Source     string              `json:"source"`
+	Reason     string              `json:"reason"`
+}
+
+// ResolveProduct resolves a free-text product name into canonical CPE
+// candidates without executing a vulnerability query.
+func (e *Engine) ResolveProduct(ctx context.Context, product, vendor string) ([]ResolvedProduct, error) {
+	product = strings.TrimSpace(product)
+	vendor = strings.TrimSpace(vendor)
+	if product == "" {
+		return nil, fmt.Errorf("%w: product name is required", ErrInsufficientIdentity)
+	}
+	if vendor == "" && strings.Count(product, ":") == 1 && !strings.ContainsAny(product, " \t") {
+		v, p, _ := strings.Cut(product, ":")
+		if v != "" && p != "" {
+			vendor, product = v, p
+		}
+	}
+	cands, err := e.resolveProductCandidates(ctx, vendor, product, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ResolvedProduct, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, ResolvedProduct{
+			Part: c.CPE.Part, Vendor: cpe.Unescape(c.CPE.Vendor), Product: cpe.Unescape(c.CPE.Product),
+			CPE: c.CPE.String(), Confidence: c.Confidence, Source: c.Source, Reason: c.Reason,
+		})
+	}
+	return out, nil
 }
