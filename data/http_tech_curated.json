@@ -7,7 +7,10 @@
     {"name": "SAP NetWeaver Application Server Java", "cpes": ["sap:netweaver_application_server_java", "sap:netweaver_as_java", "sap:netweaver"]},
     {"name": "SAP NetWeaver ABAP", "cpes": ["sap:netweaver_application_server_abap", "sap:netweaver_as_abap", "sap:netweaver"]},
     {"name": "SAP NetWeaver ICM", "cpes": ["sap:netweaver_internet_communication_manager", "sap:netweaver"]},
-    {"name": "SAP Web Dispatcher", "cpes": ["sap:web_dispatcher", "sap:netweaver"]},
+    {"name": "SAP Web Dispatcher", "cpes": ["sap:web_dispatcher", "sap:netweaver", "sap:netweaver_internet_communication_manager"]},
+    {"name": "SAP WebDispatcher", "cpes": ["sap:web_dispatcher", "sap:netweaver", "sap:netweaver_internet_communication_manager"]},
+    {"name": "SAP J2EE Engine", "cpes": ["sap:j2ee_engine", "sap:netweaver_as_java", "sap:netweaver_application_server_java", "sap:netweaver"]},
+    {"name": "SAP Web Application Server", "cpes": ["sap:netweaver", "sap:netweaver_as_java", "sap:netweaver_application_server_java"]},
     {"name": "SAP BusinessObjects", "cpes": ["sap:businessobjects_business_intelligence_platform"]},
     {"name": "SAP Solution Manager", "cpes": ["sap:solution_manager"]},
 
@@ -23,12 +26,14 @@
 
     {"name": "F5 BIG-IP", "cpes": ["f5:big-ip_local_traffic_manager", "f5:big-ip_access_policy_manager", "f5:big-ip_application_security_manager", "f5:big-ip_advanced_firewall_manager"]},
     {"name": "BIG-IP", "cpes": ["f5:big-ip_local_traffic_manager", "f5:big-ip_access_policy_manager", "f5:big-ip_application_security_manager"]},
+    {"name": "BIGIP", "cpes": ["f5:big-ip_local_traffic_manager", "f5:big-ip_access_policy_manager", "f5:big-ip_application_security_manager"]},
     {"name": "F5 BIG-IP APM", "cpes": ["f5:big-ip_access_policy_manager"]},
     {"name": "F5 BIG-IP ASM", "cpes": ["f5:big-ip_application_security_manager"]},
     {"name": "F5 BIG-IP LTM", "cpes": ["f5:big-ip_local_traffic_manager"]},
     {"name": "F5 BIG-IQ", "cpes": ["f5:big-iq_centralized_management"]},
 
     {"name": "Citrix NetScaler", "cpes": ["citrix:netscaler_adc", "citrix:netscaler_gateway", "citrix:application_delivery_controller"]},
+    {"name": "NetScaler", "cpes": ["citrix:netscaler_adc", "citrix:netscaler_gateway", "citrix:application_delivery_controller"]},
     {"name": "Citrix ADC", "cpes": ["citrix:netscaler_adc", "citrix:application_delivery_controller"]},
     {"name": "NetScaler ADC", "cpes": ["citrix:netscaler_adc", "citrix:application_delivery_controller"]},
     {"name": "Citrix Gateway", "cpes": ["citrix:netscaler_gateway", "citrix:gateway"]},

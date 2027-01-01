@@ -148,6 +148,9 @@ func (e *Engine) ApplyPlatform(ctx context.Context, res *Result, platforms []Pla
 	}
 	out.count()
 	sortVulnerabilities(out.Vulnerabilities)
+	if !cpe.IsSpecific(out.Version) {
+		out.buildWatchlist()
+	}
 	return &out, nil
 }
 

@@ -202,3 +202,131 @@ func TestQueryWindowsUBRAndAlpineDistro(t *testing.T) {
 		t.Fatalf("alpine distro query: exit %d\n%s\n%s", ra.code, ra.stdout, ra.stderr)
 	}
 }
+
+func TestVersionUnknownWatchlistAndSAPAliases(t *testing.T) {
+	dir := t.TempDir()
+	fix := filepath.Join(dir, "watchlist.json")
+	os.WriteFile(fix, []byte(`{
+		"metadata": {"dataset": "synthetic-watchlist"},
+		"cves": [
+			{
+				"cve_id": "CVE-2025-31324",
+				"published_at": "2025-04-25T00:00:00Z",
+				"description": "SAP NetWeaver unauthenticated file upload RCE",
+				"cvss_v3_score": 10.0,
+				"cvss_v3_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+				"severity": "CRITICAL",
+				"configurations": [{"nodes": [{"cpe_match": [
+					{"criteria": "cpe:2.3:a:sap:netweaver:7.50:*:*:*:*:*:*:*", "vulnerable": true}
+				]}]}]
+			},
+			{
+				"cve_id": "CVE-2024-99999",
+				"published_at": "2024-05-01T00:00:00Z",
+				"description": "SAP NetWeaver remote unauth Nuclei template issue",
+				"cvss_v3_score": 9.1,
+				"cvss_v3_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+				"severity": "CRITICAL",
+				"configurations": [{"nodes": [{"cpe_match": [
+					{"criteria": "cpe:2.3:a:sap:netweaver:7.50:*:*:*:*:*:*:*", "vulnerable": true}
+				]}]}]
+			},
+			{
+				"cve_id": "CVE-2023-11111",
+				"published_at": "2023-01-01T00:00:00Z",
+				"description": "Low-signal local auth-required issue (should NOT appear in watchlist)",
+				"cvss_v3_score": 4.0,
+				"cvss_v3_vector": "CVSS:3.1/AV:L/AC:L/PR:H/UI:R/S:U/C:L/I:N/A:N",
+				"severity": "MEDIUM",
+				"configurations": [{"nodes": [{"cpe_match": [
+					{"criteria": "cpe:2.3:a:sap:netweaver:7.50:*:*:*:*:*:*:*", "vulnerable": true}
+				]}]}]
+			}
+		],
+		"kev": [{"cve_id": "CVE-2025-31324", "vendor_project": "SAP", "product": "NetWeaver", "date_added": "2025-04-29", "known_ransomware": "Known"}],
+		"epss": [
+			{"cve_id": "CVE-2025-31324", "score": 0.94, "percentile": 0.999},
+			{"cve_id": "CVE-2024-99999", "score": 0.55, "percentile": 0.95}
+		],
+		"exploit_evidence": [
+			{"cve_id": "CVE-2025-31324", "source": "nuclei", "reference": "http/cves/2025/CVE-2025-31324.yaml", "reference_type": "template", "verified": true},
+			{"cve_id": "CVE-2024-99999", "source": "nuclei", "reference": "http/cves/2024/CVE-2024-99999.yaml", "reference_type": "template", "verified": true}
+		],
+		"cve_triage": [
+			{"cve_id": "CVE-2025-31324", "attack_vector": "network", "auth_required": "none", "user_interaction": "none", "remote_unauth": true, "attack_class": "file_upload,rce", "exploit_maturity": "kev"},
+			{"cve_id": "CVE-2024-99999", "attack_vector": "network", "auth_required": "none", "user_interaction": "none", "remote_unauth": true, "attack_class": "rce", "exploit_maturity": "template"},
+			{"cve_id": "CVE-2023-11111", "attack_vector": "local", "auth_required": "high", "user_interaction": "required", "remote_unauth": false, "attack_class": "info_disclosure", "exploit_maturity": "none"}
+		],
+		"http_tech": [
+			{"name": "SAP NetWeaver", "vendor": "sap", "product": "netweaver"},
+			{"name": "SAP WebDispatcher", "vendor": "sap", "product": "web_dispatcher"}
+		],
+		"aliases": [
+			{"observed_vendor": "sap", "observed_product": "web_dispatcher", "canonical_vendor": "sap", "canonical_product": "netweaver", "canonical_cpe_prefix": "cpe:2.3:a:sap:netweaver", "source": "fixture", "confidence": "MEDIUM"}
+		]
+	}`), 0o644)
+	db := filepath.Join(dir, "bunyip.sqlite")
+	if r := cli("--db", db, "db", "init", "--fixture", fix); r.code != exitOK {
+		t.Fatalf("init watchlist db: %s", r.stderr)
+	}
+
+	// 1. Versionless query populates watchlist (KEV first, then remote_unauth template; excludes local low-signal CVE).
+	q := cli("--db", db, "query", "--cpe", "cpe:/a:sap:netweaver", "--format", "json")
+	if q.code != exitOK {
+		t.Fatalf("versionless query: exit %d %s", q.code, q.stderr)
+	}
+	var qDoc struct {
+		Result struct {
+			MatchCount     int `json:"match_count"`
+			UnknownCount   int `json:"unknown_count"`
+			WatchlistCount int `json:"watchlist_count"`
+			Watchlist      []struct {
+				CVE            string `json:"cve"`
+				KnownExploited bool   `json:"known_exploited"`
+				VersionStatus  string `json:"version_status"`
+				Reason         string `json:"watchlist_reason"`
+			} `json:"watchlist"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(q.stdout), &qDoc); err != nil {
+		t.Fatalf("parse versionless query json: %v\n%s", err, q.stdout)
+	}
+	if qDoc.Result.MatchCount != 0 || qDoc.Result.UnknownCount != 3 || qDoc.Result.WatchlistCount != 2 || len(qDoc.Result.Watchlist) != 2 {
+		t.Fatalf("unexpected versionless counts: %+v", qDoc.Result)
+	}
+	if qDoc.Result.Watchlist[0].CVE != "CVE-2025-31324" || !qDoc.Result.Watchlist[0].KnownExploited || qDoc.Result.Watchlist[0].VersionStatus != "UNKNOWN" {
+		t.Errorf("watchlist[0] = %+v, want CVE-2025-31324 KEV UNKNOWN", qDoc.Result.Watchlist[0])
+	}
+	if qDoc.Result.Watchlist[1].CVE != "CVE-2024-99999" || qDoc.Result.Watchlist[1].KnownExploited {
+		t.Errorf("watchlist[1] = %+v, want CVE-2024-99999 non-KEV template", qDoc.Result.Watchlist[1])
+	}
+
+	// Text output shows Watchlist section.
+	qt := cli("--db", db, "query", "--cpe", "cpe:/a:sap:netweaver")
+	if qt.code != exitOK || !strings.Contains(qt.stdout, "Watchlist (version not detected") || !strings.Contains(qt.stdout, "CVE-2025-31324") {
+		t.Fatalf("versionless query text:\n%s", qt.stdout)
+	}
+
+	// 2. Versioned query does NOT populate watchlist.
+	qv := cli("--db", db, "query", "--cpe", "cpe:/a:sap:netweaver:7.50", "--format", "json")
+	if qv.code != exitOK || strings.Contains(qv.stdout, `"watchlist"`) || !strings.Contains(qv.stdout, `"match_count": 3`) {
+		t.Fatalf("versioned query should omit watchlist:\n%s", qv.stdout)
+	}
+
+	// 3. Versionless httpx ingest (SAP WebDispatcher via alias -> sap:netweaver) populates summary.watchlist_leads & watchlist_kev.
+	httpxFile := filepath.Join(dir, "httpx.json")
+	os.WriteFile(httpxFile, []byte(`{"url":"https://sap.example.test","host":"10.0.0.5","port":"443","scheme":"https","tech":["SAP WebDispatcher"]}`+"\n"), 0o644)
+	ri := cli("--db", db, "ingest", "--from", "httpx", "--format", "json", httpxFile)
+	if ri.code != exitOK {
+		t.Fatalf("httpx ingest json: exit %d %s", ri.code, ri.stderr)
+	}
+	for _, want := range []string{`"watchlist_leads": 2`, `"watchlist_kev": 1`, `"CVE-2025-31324"`} {
+		if !strings.Contains(ri.stdout, want) {
+			t.Errorf("httpx ingest JSON missing %s:\n%s", want, ri.stdout)
+		}
+	}
+	rit := cli("--db", db, "ingest", "--from", "httpx", httpxFile)
+	if rit.code != exitOK || !strings.Contains(rit.stdout, "Watchlist (version unknown; verify applicability): 2 high-signal lead(s) (1 in CISA KEV)") {
+		t.Fatalf("httpx ingest text:\n%s", rit.stdout)
+	}
+}

@@ -90,6 +90,11 @@
     {"observed": "a:magento:magento", "canonical": ["a:adobe:magento"], "confidence": "HIGH"},
     {"observed": "a:sap:netweaver_as_java", "canonical": ["a:sap:netweaver_application_server_java", "a:sap:netweaver"], "confidence": "HIGH"},
     {"observed": "a:sap:netweaver_application_server_java", "canonical": ["a:sap:netweaver_as_java", "a:sap:netweaver"], "confidence": "HIGH"},
+    {"observed": "a:sap:netweaver", "canonical": ["a:sap:netweaver_as_java", "a:sap:netweaver_application_server_java"], "confidence": "MEDIUM"},
+    {"observed": "a:sap:web_dispatcher", "canonical": ["a:sap:netweaver", "a:sap:netweaver_internet_communication_manager"], "confidence": "MEDIUM"},
+    {"observed": "a:sap:j2ee_engine", "canonical": ["a:sap:netweaver_as_java", "a:sap:netweaver_application_server_java", "a:sap:netweaver"], "confidence": "HIGH"},
+    {"observed": "a:f5:big-ip", "canonical": ["a:f5:big-ip_local_traffic_manager", "a:f5:big-ip_access_policy_manager", "a:f5:big-ip_application_security_manager"], "confidence": "HIGH"},
+    {"observed": "a:citrix:netscaler", "canonical": ["a:citrix:netscaler_adc", "a:citrix:netscaler_gateway"], "confidence": "HIGH"},
     {"observed": "a:atlassian:confluence", "canonical": ["a:atlassian:confluence_server", "a:atlassian:confluence_data_center"], "confidence": "HIGH"},
     {"observed": "a:atlassian:jira", "canonical": ["a:atlassian:jira_server", "a:atlassian:jira_data_center"], "confidence": "HIGH"},
     {"observed": "a:citrix:application_delivery_controller", "canonical": ["a:citrix:netscaler_adc"], "confidence": "HIGH"}

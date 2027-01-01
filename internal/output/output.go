@@ -102,6 +102,24 @@ func WriteText(w io.Writer, r *matcher.Result) error {
 			p.f(", %d fixed in the distribution package", r.DistroFixedCount)
 		}
 		p.f("\n")
+		if len(r.Watchlist) > 0 {
+			p.f("\nWatchlist (version not detected; verify applicability before acting):\n")
+			for _, w := range r.Watchlist {
+				cvss := "CVSS n/a"
+				if w.CVSS != nil {
+					cvss = fmt.Sprintf("CVSS %.1f", *w.CVSS)
+				}
+				src := ""
+				if len(w.ExploitSources) > 0 {
+					src = " [" + strings.Join(w.ExploitSources, ", ") + "]"
+				}
+				kev := "NO"
+				if w.KnownExploited {
+					kev = "YES"
+				}
+				p.f("  %-16s %-9s %-9s KEV:%-3s%s\n", w.CVE, orDash(w.Severity), cvss, kev, src)
+			}
+		}
 		shownUnknownHeader := false
 		var fixed []string
 		for _, v := range r.Vulnerabilities {

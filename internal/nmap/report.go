@@ -63,6 +63,8 @@ type Summary struct {
 	// release decided: confirmed (counted as matches) or excluded (not).
 	PlatformConfirmed int `json:"platform_confirmed"`
 	PlatformExcluded  int `json:"platform_excluded"`
+	WatchlistLeads    int `json:"watchlist_leads,omitempty"` // version-unknown high-signal leads
+	WatchlistKEV      int `json:"watchlist_kev,omitempty"`   // ... of which in CISA KEV
 }
 
 type HostReport struct {
@@ -445,6 +447,12 @@ func (s *Summary) add(sr ServiceReport) {
 	}
 	if d := sr.Result.Distro; d != nil && d.EndOfLife != "" {
 		s.EndOfLife++
+	}
+	for _, w := range sr.Result.Watchlist {
+		s.WatchlistLeads++
+		if w.KnownExploited {
+			s.WatchlistKEV++
+		}
 	}
 	for _, v := range sr.Result.Vulnerabilities {
 		if v.Distro != nil && v.Distro.Status == distro.Fixed {

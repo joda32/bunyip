@@ -184,11 +184,41 @@ type Result struct {
 	UnknownCount          int               `json:"unknown_count"`                     // version UNKNOWN, excluding distro-FIXED
 	DistroFixedCount      int               `json:"distro_fixed_count"`                // fixed in the distribution package
 	PlatformExcludedCount int               `json:"platform_excluded_count,omitempty"` // only on platforms the host does not run
+	WatchlistCount        int               `json:"watchlist_count,omitempty"`         // high-signal leads when version is unknown
 	Distro                *distro.Context   `json:"distro,omitempty"`
 	ProductEOL            *ProductEOLStatus `json:"product_eol,omitempty"`
+	Watchlist             []WatchlistItem   `json:"watchlist,omitempty"` // version-unknown KEV & remote-unauth exploit leads
 	Vulnerabilities       []Vulnerability   `json:"vulnerabilities"`
 	Warnings              []string          `json:"warnings"`
 	Evaluations           []RuleEvaluation  `json:"-"` // every rule, for --debug
+}
+
+// WatchlistItem is a high-signal CVE surfaced when a product was identified
+// without a numeric version (version_status == UNKNOWN). It is strictly an
+// unconfirmed investigation lead (never counted as a version match) so
+// operators and scanners know which KEVs or remote-unauth exploits/templates
+// to verify against the target.
+type WatchlistItem struct {
+	CVE             string     `json:"cve"`
+	Description     string     `json:"description,omitempty"`
+	CVSS            *float64   `json:"cvss"`
+	Severity        string     `json:"severity"`
+	KnownExploited  bool       `json:"known_exploited"`
+	KnownRansomware bool       `json:"known_ransomware,omitempty"`
+	KEVDateAdded    string     `json:"kev_date_added,omitempty"`
+	EPSSScore       *float64   `json:"epss_score,omitempty"`
+	PublicExploit   bool       `json:"public_exploit"`
+	ExploitSources  []string   `json:"exploit_sources,omitempty"`
+	ExploitEvidence []Evidence `json:"exploit_evidence,omitempty"`
+	AttackVector    string     `json:"attack_vector,omitempty"`
+	AuthRequired    string     `json:"auth_required,omitempty"`
+	RemoteUnauth    bool       `json:"remote_unauth,omitempty"`
+	AttackClass     []string   `json:"attack_class,omitempty"`
+	ExploitMaturity string     `json:"exploit_maturity,omitempty"`
+	Priority        Priority   `json:"priority"`
+	WatchlistReason string     `json:"watchlist_reason"`
+	MatchedCPE      string     `json:"matched_cpe,omitempty"`
+	VersionStatus   string     `json:"version_status"`
 }
 
 // ProductEOLStatus reports whether the queried product version falls in a
@@ -365,6 +395,9 @@ func (e *Engine) Query(ctx context.Context, cands []identity.Candidate, in *Dist
 	}
 	res.count()
 	sortVulnerabilities(res.Vulnerabilities)
+	if !cpe.IsSpecific(first.Version) {
+		res.buildWatchlist()
+	}
 
 	if res.Distro == nil || (res.Distro.Status != distro.Resolved && res.Distro.Status != distro.Ambiguous) {
 		res.Warnings = append(res.Warnings, backportWarning)
@@ -446,6 +479,9 @@ func (e *Engine) Reaggregate(ctx context.Context, res *Result) error {
 	}
 	res.count()
 	sortVulnerabilities(res.Vulnerabilities)
+	if !cpe.IsSpecific(res.Version) {
+		res.buildWatchlist()
+	}
 	return nil
 }
 
@@ -743,6 +779,113 @@ func matchEOLCycle(ver string, cycles []database.ProductEOL) *database.ProductEO
 		}
 	}
 	return best
+}
+
+const (
+	watchlistMaxKEV   = 25
+	watchlistMaxTotal = 15
+)
+
+// buildWatchlist populates Result.Watchlist with bounded, high-signal
+// investigation leads when the queried product has no specific version.
+// Tier 1 includes CISA KEV CVEs (newest kev_date_added first, capped at 25);
+// Tier 2 appends remote-unauthenticated CVEs with verified Nuclei templates
+// or Metasploit exploit modules until reaching 15 total entries.
+func (r *Result) buildWatchlist() {
+	r.Watchlist = nil
+	r.WatchlistCount = 0
+
+	var kevs, highSignal []Vulnerability
+	for _, v := range r.Vulnerabilities {
+		if v.VersionStatus != version.Unknown || v.distroFixed() || v.Applicability == PlatformExcluded {
+			continue
+		}
+		if v.KnownExploited {
+			kevs = append(kevs, v)
+		} else if v.RemoteUnauth && (v.ExploitMaturity == "template" || v.ExploitMaturity == "weaponized") {
+			highSignal = append(highSignal, v)
+		}
+	}
+	if len(kevs) == 0 && len(highSignal) == 0 {
+		return
+	}
+
+	sort.SliceStable(kevs, func(i, j int) bool {
+		a, b := kevs[i], kevs[j]
+		if a.KEVDateAdded != b.KEVDateAdded {
+			return a.KEVDateAdded > b.KEVDateAdded
+		}
+		if a.RemoteUnauth != b.RemoteUnauth {
+			return a.RemoteUnauth
+		}
+		if x, y := cvssOrNeg(a.EPSSScore), cvssOrNeg(b.EPSSScore); x != y {
+			return x > y
+		}
+		if x, y := cvssOrNeg(a.CVSS), cvssOrNeg(b.CVSS); x != y {
+			return x > y
+		}
+		return a.CVE < b.CVE
+	})
+
+	sort.SliceStable(highSignal, func(i, j int) bool {
+		a, b := highSignal[i], highSignal[j]
+		if x, y := a.ExploitMaturity == "template", b.ExploitMaturity == "template"; x != y {
+			return x
+		}
+		if x, y := cvssOrNeg(a.EPSSScore), cvssOrNeg(b.EPSSScore); x != y {
+			return x > y
+		}
+		if x, y := cvssOrNeg(a.CVSS), cvssOrNeg(b.CVSS); x != y {
+			return x > y
+		}
+		return a.CVE < b.CVE
+	})
+
+	toItem := func(v Vulnerability) WatchlistItem {
+		var reason string
+		switch {
+		case v.KnownExploited && v.RemoteUnauth:
+			reason = "CISA KEV (remote unauthenticated); version not detected — verify applicability"
+		case v.KnownExploited:
+			reason = "CISA KEV; version not detected — verify applicability"
+		case v.ExploitMaturity == "template":
+			reason = "Remote unauthenticated with verified Nuclei template; version not detected — verify applicability"
+		default:
+			reason = "Remote unauthenticated with verified exploit module; version not detected — verify applicability"
+		}
+		return WatchlistItem{
+			CVE:             v.CVE,
+			Description:     v.Description,
+			CVSS:            v.CVSS,
+			Severity:        v.Severity,
+			KnownExploited:  v.KnownExploited,
+			KnownRansomware: v.KnownRansomware,
+			KEVDateAdded:    v.KEVDateAdded,
+			EPSSScore:       v.EPSSScore,
+			PublicExploit:   v.PublicExploit,
+			ExploitSources:  v.ExploitSources,
+			ExploitEvidence: v.ExploitEvidence,
+			AttackVector:    v.AttackVector,
+			AuthRequired:    v.AuthRequired,
+			RemoteUnauth:    v.RemoteUnauth,
+			AttackClass:     v.AttackClass,
+			ExploitMaturity: v.ExploitMaturity,
+			Priority:        v.Priority,
+			WatchlistReason: reason,
+			MatchedCPE:      v.MatchedCPE,
+			VersionStatus:   string(v.VersionStatus),
+		}
+	}
+
+	out := make([]WatchlistItem, 0, min(len(kevs), watchlistMaxKEV)+watchlistMaxTotal)
+	for i := 0; i < len(kevs) && i < watchlistMaxKEV; i++ {
+		out = append(out, toItem(kevs[i]))
+	}
+	for i := 0; i < len(highSignal) && len(out) < watchlistMaxTotal; i++ {
+		out = append(out, toItem(highSignal[i]))
+	}
+	r.Watchlist = out
+	r.WatchlistCount = len(out)
 }
 
 // sortVulnerabilities applies the transparent priority policy:

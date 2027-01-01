@@ -40,6 +40,10 @@ func WriteNmapText(w io.Writer, r *nmap.Report) error {
 	p.f("unidentified %d, not probed %d\n", s.Unidentified, s.NotProbed)
 	p.f("Candidate vulnerabilities: %d version matches (%d in CISA KEV, %d with public exploit evidence), %d undetermined\n",
 		s.VersionMatches, s.KnownExploited, s.PublicExploit, s.Undetermined)
+	if s.WatchlistLeads > 0 {
+		p.f("Watchlist (version unknown; verify applicability): %d high-signal lead(s) (%d in CISA KEV)\n",
+			s.WatchlistLeads, s.WatchlistKEV)
+	}
 	if s.EndOfLife > 0 {
 		p.f("END OF LIFE: %d service(s) run on a distribution release past its end of life (no further security updates)\n", s.EndOfLife)
 	}
@@ -145,6 +149,26 @@ func writeServiceText(p *printer, sr nmap.ServiceReport) {
 		}
 		p.f("    %-16s %-9s %-9s exploit:%-3s KEV:%-3s %s%s\n", v.CVE, orDash(v.Severity), cvssShort(v),
 			yesNo(v.PublicExploit), yesNo(v.KnownExploited), v.VersionStatus, flags(v, sr.Result))
+	}
+	if len(sr.Result.Watchlist) > 0 {
+		p.f("    Watchlist (version unknown; verify applicability):\n")
+		const maxShown = 10
+		for i, w := range sr.Result.Watchlist {
+			if i == maxShown {
+				p.f("      ... %d more watchlist leads (see --format json)\n", len(sr.Result.Watchlist)-i)
+				break
+			}
+			cvss := "CVSS n/a"
+			if w.CVSS != nil {
+				cvss = fmt.Sprintf("CVSS %.1f", *w.CVSS)
+			}
+			src := ""
+			if len(w.ExploitSources) > 0 {
+				src = " [" + strings.Join(w.ExploitSources, ", ") + "]"
+			}
+			p.f("      %-16s %-9s %-9s KEV:%-3s exploit:%-3s%s\n",
+				w.CVE, orDash(w.Severity), cvss, yesNo(w.KnownExploited), yesNo(w.PublicExploit), src)
+		}
 	}
 	if unknown > 0 {
 		p.f("    + %d undetermined (version could not be evaluated; see --format json)\n", unknown)
