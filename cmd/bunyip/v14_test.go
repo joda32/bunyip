@@ -178,3 +178,27 @@ func TestIngestNucleiAndPackages(t *testing.T) {
 		t.Fatalf("sbom ingest: exit %d\n%s\n%s", rs.code, rs.stdout, rs.stderr)
 	}
 }
+
+func TestQueryWindowsUBRAndAlpineDistro(t *testing.T) {
+	wdb := filepath.Join(t.TempDir(), "win.sqlite")
+	if r := cli("--db", wdb, "db", "init", "--fixture", "../../testdata/fixtures/windows.json"); r.code != exitOK {
+		t.Fatalf("init: %s", r.stderr)
+	}
+	// Exact UBR query: Windows Server 2022 build 20348 at an exact patch level.
+	r := cli("--db", wdb, "query", "--windows-build", "10.0.20348.2000", "--windows-kind", "server", "--format", "json")
+	if r.code != exitOK || !strings.Contains(r.stdout, `"patch_evaluated": true`) || !strings.Contains(r.stdout, `"release": "Windows Server 2022"`) {
+		t.Fatalf("windows UBR query: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+	// Batch mode with windows_build
+	var out, errOut bytes.Buffer
+	code := runWithStdin([]string{"--db", wdb, "query", "--batch"},
+		strings.NewReader(`{"id":"w1","windows_build":"10.0.20348.2000","windows_kind":"server"}`+"\n"), &out, &errOut)
+	if code != exitOK || !strings.Contains(out.String(), `"patch_evaluated":true`) {
+		t.Fatalf("windows UBR batch: exit %d\n%s\n%s", code, out.String(), errOut.String())
+	}
+	// Alpine --distro + --package-version parses apk revision cleanly.
+	ra := cli("--db", wdb, "query", "--cpe", "cpe:/a:apache:http_server:2.4.55", "--distro", "alpine", "--package-version", "2.4.55-r0", "--format", "json")
+	if ra.code != exitOK {
+		t.Fatalf("alpine distro query: exit %d\n%s\n%s", ra.code, ra.stdout, ra.stderr)
+	}
+}

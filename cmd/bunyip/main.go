@@ -28,6 +28,7 @@ import (
 	"bunyip/internal/output"
 	"bunyip/internal/release"
 	"bunyip/internal/version"
+	"bunyip/internal/windows"
 )
 
 // Exit codes.
@@ -51,10 +52,11 @@ Usage:
 
 Commands:
   query (--cpe CPE | --product NAME [--vendor V] [--version VER] |
-         --ecosystem ECO --package PKG [--version VER] | --batch) [--format text|json]
-        [--distro NAME [--package-version VER]]  find candidate CVEs for a CPE, product, or package
-                                         (distros: ubuntu, debian, redhat, rocky, almalinux, centos)
-                                         (ecosystems: npm, pypi, packagist, go, maven)
+         --ecosystem ECO --package PKG [--version VER] |
+         --windows-build VER [--windows-kind server|client] | --batch) [--format text|json]
+        [--distro NAME [--package-version VER]]  find candidate CVEs for a CPE, product, package, or Windows build
+                                         (distros: ubuntu, debian, redhat, rocky, almalinux, centos, alpine, suse)
+                                         (ecosystems: npm, pypi, packagist, go, maven, wordpress-plugin, wordpress-theme, drupal-module)
   resolve NAME [--vendor V] [--format text|json]
                                          resolve a product/technology name to canonical CPEs
   cve CVE-ID [CVE-ID...] [--format text|json] [--with-products]
@@ -267,11 +269,13 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdin io.Reader, s
 	productArg := fs.String("product", "", "product name (e.g. 'SAP NetWeaver', 'WordPress', or 'vendor:product')")
 	vendorArg := fs.String("vendor", "", "optional vendor name when using --product")
 	versionArg := fs.String("version", "", "optional product or package version")
-	ecoArg := fs.String("ecosystem", "", "package ecosystem (npm, pypi, packagist, go, maven)")
+	ecoArg := fs.String("ecosystem", "", "package ecosystem (npm, pypi, packagist, go, maven, wordpress-plugin, wordpress-theme, drupal-module)")
 	pkgArg := fs.String("package", "", "package name within --ecosystem")
+	winBuildArg := fs.String("windows-build", "", "Windows build or exact UBR patch level (e.g. 10.0.20348 or 10.0.20348.2849)")
+	winKindArg := fs.String("windows-kind", "", "optional Windows release kind for --windows-build: server or client")
 	batchArg := fs.Bool("batch", false, "read JSONL query requests from stdin and emit one JSON result per line")
 	formatArg := fs.String("format", "text", "output format: text or json")
-	distroArg := fs.String("distro", "", "distribution the software was installed from (ubuntu, debian, redhat, rocky, almalinux, centos)")
+	distroArg := fs.String("distro", "", "distribution the software was installed from (ubuntu, debian, redhat, rocky, almalinux, centos, alpine, suse)")
 	pkgVerArg := fs.String("package-version", "", "installed distribution package version, e.g. 1:9.6p1-3ubuntu13.18")
 	if err := parseSub(fs, args); err != nil {
 		return err
@@ -283,20 +287,24 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdin io.Reader, s
 	hasCPE := strings.TrimSpace(*cpeArg) != ""
 	hasProduct := strings.TrimSpace(*productArg) != ""
 	hasPkg := strings.TrimSpace(*ecoArg) != "" || strings.TrimSpace(*pkgArg) != ""
+	hasWin := strings.TrimSpace(*winBuildArg) != ""
 	modes := 0
-	for _, b := range []bool{hasCPE, hasProduct, hasPkg, *batchArg} {
+	for _, b := range []bool{hasCPE, hasProduct, hasPkg, hasWin, *batchArg} {
 		if b {
 			modes++
 		}
 	}
 	if modes != 1 {
-		return usageError{"query: give exactly one of --cpe, --product, --ecosystem/--package, or --batch"}
+		return usageError{"query: give exactly one of --cpe, --product, --ecosystem/--package, --windows-build, or --batch"}
 	}
 	if hasPkg && (strings.TrimSpace(*ecoArg) == "" || strings.TrimSpace(*pkgArg) == "") {
 		return usageError{"query: --ecosystem and --package must be given together"}
 	}
 	if !hasProduct && strings.TrimSpace(*vendorArg) != "" {
 		return usageError{"query: --vendor requires --product"}
+	}
+	if !hasWin && strings.TrimSpace(*winKindArg) != "" {
+		return usageError{"query: --windows-kind requires --windows-build"}
 	}
 	if hasCPE && strings.TrimSpace(*versionArg) != "" {
 		return usageError{"query: --version requires --product or --package"}
@@ -318,6 +326,24 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdin io.Reader, s
 	}
 	if *batchArg {
 		return runBatchQuery(ctx, engine, stdin, stdout)
+	}
+	if hasWin {
+		assessor, err := windows.NewAssessor(ctx, engine)
+		if err != nil {
+			return err
+		}
+		as, err := assessor.AssessExact(ctx, *winBuildArg, *winKindArg)
+		if err != nil {
+			return err
+		}
+		if format == output.JSON {
+			info, err := databaseInfo(ctx, store)
+			if err != nil {
+				return err
+			}
+			return output.WriteWindowsQueryJSON(stdout, as, info)
+		}
+		return output.WriteWindowsQueryText(stdout, as)
 	}
 	if hasPkg {
 		res, err := engine.QueryPackage(ctx, *ecoArg, *pkgArg, *versionArg)
@@ -370,6 +396,8 @@ type batchRequest struct {
 	PackageVersion string `json:"package_version,omitempty"`
 	Ecosystem      string `json:"ecosystem,omitempty"`
 	Package        string `json:"package,omitempty"`
+	WindowsBuild   string `json:"windows_build,omitempty"`
+	WindowsKind    string `json:"windows_kind,omitempty"`
 	CVE            string `json:"cve,omitempty"`
 }
 
@@ -377,6 +405,7 @@ type batchResponse struct {
 	ID      string                 `json:"id,omitempty"`
 	Result  *matcher.Result        `json:"result,omitempty"`
 	Package *matcher.PackageResult `json:"package,omitempty"`
+	Windows []windows.Assessment   `json:"windows,omitempty"`
 	CVE     *matcher.CVERecord     `json:"cve,omitempty"`
 	Error   string                 `json:"error,omitempty"`
 }
@@ -386,6 +415,7 @@ func runBatchQuery(ctx context.Context, engine *matcher.Engine, stdin io.Reader,
 	sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
 	enc := json.NewEncoder(stdout)
 	enc.SetEscapeHTML(false)
+	var winAssessor *windows.Assessor
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -404,6 +434,19 @@ func runBatchQuery(ctx context.Context, engine *matcher.Engine, stdin io.Reader,
 				resp.Error = err.Error()
 			} else if len(recs) > 0 {
 				resp.CVE = &recs[0]
+			}
+		case req.WindowsBuild != "":
+			if winAssessor == nil {
+				var err error
+				if winAssessor, err = windows.NewAssessor(ctx, engine); err != nil {
+					resp.Error = err.Error()
+					break
+				}
+			}
+			if as, err := winAssessor.AssessExact(ctx, req.WindowsBuild, req.WindowsKind); err != nil {
+				resp.Error = err.Error()
+			} else {
+				resp.Windows = as
 			}
 		case req.Ecosystem != "" && req.Package != "":
 			r, err := engine.QueryPackage(ctx, req.Ecosystem, req.Package, req.Version)
@@ -962,7 +1005,7 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 		if bopts.Releases, err = build.LoadReleases(*releasesPath); err != nil {
 			return err
 		}
-		for _, name := range []string{"ubuntu", "debian", "redhat", "rocky", "almalinux"} {
+		for _, name := range []string{"ubuntu", "debian", "redhat", "rocky", "almalinux", "alpine", "suse"} {
 			d := build.Distros[name]
 			var zipPath string
 			if *cache != "" {
@@ -1121,16 +1164,23 @@ func distroInput(name, pkgVersion string) (*matcher.DistroInput, error) {
 		}
 		return nil, nil
 	}
-	names := map[string]string{"ubuntu": "Ubuntu", "debian": "Debian", "redhat": "Red Hat", "rocky": "Rocky Linux",
-		"almalinux": "AlmaLinux", "centos": "CentOS"}
+	names := map[string]string{
+		"ubuntu": "Ubuntu", "debian": "Debian", "redhat": "Red Hat", "rocky": "Rocky Linux",
+		"almalinux": "AlmaLinux", "centos": "CentOS", "alpine": "Alpine", "suse": "SUSE",
+	}
 	display, ok := names[strings.ToLower(name)]
 	if !ok {
-		return nil, fmt.Errorf("query: unsupported --distro %q (supported: almalinux, centos, debian, redhat, rocky, ubuntu)", name)
+		return nil, fmt.Errorf("query: unsupported --distro %q (supported: almalinux, alpine, centos, debian, redhat, rocky, suse, ubuntu)", name)
 	}
 	info := identity.DistroInfo{Name: display, Key: strings.ToLower(name)}
 	if pkgVersion != "" {
 		parse := version.ParseDeb
-		if info.Key != "ubuntu" && info.Key != "debian" {
+		switch info.Key {
+		case "ubuntu", "debian":
+			parse = version.ParseDeb
+		case "alpine":
+			parse = version.ParseAPK
+		default:
 			parse = version.ParseRPM
 		}
 		v, err := parse(pkgVersion)

@@ -7,6 +7,7 @@ import (
 
 	"bunyip/internal/ingest"
 	"bunyip/internal/matcher"
+	"bunyip/internal/windows"
 )
 
 type packageDocument struct {
@@ -168,6 +169,29 @@ func WritePackageReportText(w io.Writer, r *ingest.PackageReport) error {
 			}
 			p.f("  %-34s %-9s KEV:%-3s %s%s\n", id, orDash(v.Severity), yesNo(v.KnownExploited), v.VersionStatus, fix)
 		}
+	}
+	return p.err
+}
+
+type windowsQueryDocument struct {
+	OutputVersion string               `json:"output_version"`
+	Database      DatabaseInfo         `json:"database"`
+	Assessments   []windows.Assessment `json:"assessments"`
+}
+
+// WriteWindowsQueryJSON writes `bunyip query --windows-build` output as JSON.
+func WriteWindowsQueryJSON(w io.Writer, as []windows.Assessment, db DatabaseInfo) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	return enc.Encode(windowsQueryDocument{OutputVersion: OutputVersion, Database: db, Assessments: as})
+}
+
+// WriteWindowsQueryText writes `bunyip query --windows-build` output as text.
+func WriteWindowsQueryText(w io.Writer, as []windows.Assessment) error {
+	p := &printer{w: w}
+	for _, a := range as {
+		writeWindowsText(p, a)
 	}
 	return p.err
 }

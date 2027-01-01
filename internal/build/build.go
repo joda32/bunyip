@@ -446,7 +446,8 @@ func writeMetadata(ctx context.Context, db *sql.DB, feeds []Feed, cat KEVCatalog
 		{"cvelistv5_release", opts.CVEListV5Release},
 		{"cvelistv5_cves_filled", fmt.Sprintf("%d", stats.CVEListV5.CVEsFilled)},
 		{"cvelistv5_rules_added", fmt.Sprintf("%d", stats.CVEListV5.RulesAdded)},
-		{"osv_package_advisories", fmt.Sprintf("%d", stats.OSVPackageRows)},
+		{"cvelistv5_plugin_advisories", fmt.Sprintf("%d", stats.CVEListV5.PluginRowsAdded)},
+		{"osv_package_advisories", countStr(ctx, db, "SELECT COUNT(*) FROM osv_packages")},
 		{"cve_triage_rows", fmt.Sprintf("%d", stats.TriageRows)},
 	}
 	tx, err := db.BeginTx(ctx, nil)

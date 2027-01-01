@@ -122,11 +122,20 @@ func TestBuildV14EndToEnd(t *testing.T) {
 			"cveMetadata": {"cveId": "CVE-2025-31324", "state": "PUBLISHED"},
 			"containers": {
 				"cna": {
-					"affected": [{
-						"vendor": "SAP_SE",
-						"product": "SAP NetWeaver Visual Composer",
-						"versions": [{"version": "7.50", "status": "affected"}]
-					}]
+					"affected": [
+						{
+							"vendor": "SAP_SE",
+							"product": "SAP NetWeaver Visual Composer",
+							"versions": [{"version": "7.50", "status": "affected"}]
+						},
+						{
+							"vendor": "Elementor",
+							"product": "Elementor Website Builder",
+							"collectionURL": "https://wordpress.org/plugins",
+							"packageName": "elementor",
+							"versions": [{"version": "0", "lessThan": "3.19.0", "status": "affected"}]
+						}
+					]
 				}
 			}
 		}`),
@@ -203,10 +212,14 @@ func TestBuildV14EndToEnd(t *testing.T) {
 	if err != nil || len(idx) == 0 {
 		t.Errorf("product_index sap_netweaver: %v %+v", err, idx)
 	}
-	// Verify osv_packages lookup.
+	// Verify osv_packages lookup (both npm and WordPress plugin from CVEListV5).
 	osvRows, err := store.OSVPackageAdvisories(context.Background(), "npm", "lodash")
 	if err != nil || len(osvRows) != 1 || osvRows[0].Fixed != "4.17.21" {
 		t.Errorf("osv_packages lodash: %v %+v", err, osvRows)
+	}
+	wpRows, err := store.OSVPackageAdvisories(context.Background(), "wordpress-plugin", "elementor")
+	if err != nil || len(wpRows) != 1 || wpRows[0].Fixed != "3.19.0" || wpRows[0].CVEID != "CVE-2025-31324" {
+		t.Errorf("osv_packages wordpress-plugin elementor: %v %+v", err, wpRows)
 	}
 	var _ = bytes.Buffer{}
 }

@@ -1,7 +1,7 @@
-# Wayfinder v2 Integration & Upgrade Reference (Bunyip v0.4.0 → v0.5.0, Schema v14)
+# Wayfinder v2 Integration & Upgrade Reference (Bunyip v0.4.0 → v0.6.0, Schema v14)
 
 > **Audience:** Wayfinder v2 developers and autonomous sessions integrating with Bunyip (`wf2-api` `researcher.py` and `wf2-worker` `network_recon.py`).
-> This document details every capability added in **Bunyip v0.4.0 and v0.5.0**, the **schema v14** additive tables, exact CLI contracts, direct read-only SQLite query recipes, and nightly DB distribution mechanics.
+> This document details every capability added in **Bunyip v0.4.0, v0.5.0, and v0.6.0**, the **schema v14** additive tables, exact CLI contracts, direct read-only SQLite query recipes, and nightly DB distribution mechanics.
 
 ---
 
@@ -28,8 +28,8 @@ Every `exploit_evidence` row now populates `verified` (`0`/`1`) and structured `
 
 | Priority Rank | `source` | `reference_type` | `verified` Meaning | `metadata_json` Fields |
 |---|---|---|---|---|
-| 1 (highest) | `nuclei` | `template` | `1` (curated ProjectDiscovery template) | `template_id`, `name`, `severity`, `tags[]`, `cwe[]` |
-| 2 | `metasploit` | `module` | `1` when MSF `rank >= 400` (Good/Great/Excellent) | `module_type`, `rank`, `rank_name`, `name`, `rport`, `disclosure_date`, `platform`, `check` |
+| 1 (highest) | `nuclei` | `template` | `1` (curated ProjectDiscovery template) | `template_id`, `protocol` (`http`/`network`), `name`, `severity`, `tags[]`, `cwe[]`, `methods[]` (`GET`/`POST`/…), `paths[]` (clean endpoint paths) |
+| 2 | `metasploit` | `module` | `1` when MSF `rank >= 400` (Good/Great/Excellent) | `module_type`, `rank`, `rank_name`, `name`, `rport`, `services[]`, `disclosure_date`, `platform`, `check`, `post_auth`, `default_credential`, `needs_cleanup`, `stability[]` (e.g. `crash-safe`), `reliability[]`, `side_effects[]`, `aka[]` |
 | 3 | `exploit-db` | `exploit` | `1` when EDB `verified == 1` | `type` (`webapps`/`remote`/`local`/`dos`), `platform`, `port`, `description`, `date_published`, `tags[]` |
 | 4 | `github-poc` | `poc` | `0` (top 3 non-fork repos per CVE by stars from `nomi-sec/PoC-in-GitHub`) | `repo`, `stars`, `forks`, `description`, `pushed_at` |
 | 5 | `nvd-reference` | `exploit-reference` | `0` | `reference_source`, `tags[]` |
@@ -44,9 +44,10 @@ Every `exploit_evidence` row now populates `verified` (`0`/`1`) and structured `
 ### 2.2 Closing the NVD Configuration Blind Spot (`CVEListV5` Fallback)
 `bunyip update` now pulls `CVEProject/cvelistV5` (latest midnight release) and generates applicability rules **strictly for CVEs in `cves` that have zero NVD `cve_configurations`**:
 - **Tier 1 (`rule_source = 'cvelistv5-adp'`):** Explicit application CPE 2.3 strings from CISA ADP / CNA `affected[].cpes` (confidence capped at `HIGH`).
-- **Tier 2 (`rule_source = 'cvelistv5-cna'`):** CNA `affected[]` vendor/product/version blocks resolved strictly via Bunyip's `product_index` and curated enterprise CNA mappings (SAP NetWeaver, Ivanti, Fortinet, PAN-OS, Citrix NetScaler, F5 BIG-IP, SharePoint, Exchange, Oracle WebLogic, Adobe AEM/ColdFusion, Atlassian, VMware/Broadcom, etc.) — confidence capped at `MEDIUM`.
+- **Tier 2 (`rule_source = 'cvelistv5-cna'`):** CNA `affected[]` vendor/product/version blocks resolved strictly via Bunyip's `product_index`, curated enterprise CNA mappings, and NVD's own existing `(criteria_vendor, criteria_product)` vocabulary — confidence capped at `MEDIUM`, zero invented CPEs.
+- **WordPress Plugins/Themes & Drupal Modules (v0.6.0):** Patchstack/WPScan/Wordfence CNA entries with `collectionURL` pointing to `wordpress.org/plugins`, `wordpress.org/themes`, or `drupal.org/project` are ingested directly into `osv_packages` under ecosystems **`wordpress-plugin`**, **`wordpress-theme`**, and **`drupal-module`** (queryable via `bunyip query --ecosystem wordpress-plugin --package <slug> --version <ver>`).
 - NVD rules (`rule_source = 'nvd'`) are **never overwritten or diluted**.
-- `database_metadata` tracks `cvelistv5_release`, `cvelistv5_cves_filled`, and `cvelistv5_rules_added`.
+- `database_metadata` tracks `cvelistv5_release`, `cvelistv5_cves_filled`, `cvelistv5_rules_added`, and `cvelistv5_plugin_advisories`.
 
 ### 2.3 Curated Enterprise Product Catalog & Multi-CPE Web Ingest
 - Embedded first-party catalog (`data/http_tech_curated.json`) is merged with webappanalyzer into `http_tech` at build time (covering SAP NetWeaver, Oracle WebLogic/EBS/OAM, F5 BIG-IP, Citrix NetScaler/ADC, Ivanti/Pulse, Microsoft SharePoint/Exchange/IIS/Sitecore, Adobe AEM/ColdFusion, Atlassian, ForgeRock, MuleSoft, Keycloak, Spring Boot, Fortinet, PAN-OS, VMware, etc.).
@@ -78,9 +79,12 @@ Unified normalized product-name → canonical CPE lookup table derived from `htt
 - Replaces ad-hoc `LIKE` fallbacks in `researcher.py` with O(1) indexed lookups.
 
 #### `osv_packages` (indexed on `(ecosystem, package)` and `(cve_id)`)
-Package-ecosystem vulnerability ranges from OSV.dev for **`npm`**, **`pypi`**, **`packagist`**, **`go`**, and **`maven`** (malicious-package `MAL-*` spam excluded).
+Package-ecosystem vulnerability ranges from OSV.dev (**`npm`**, **`pypi`**, **`packagist`**, **`go`**, **`maven`**; malicious-package `MAL-*` spam excluded) plus CVEListV5 CMS plugin/theme ecosystems (**`wordpress-plugin`**, **`wordpress-theme`**, **`drupal-module`**).
 - Columns: `id`, `advisory_id`, `cve_id`, `ecosystem`, `package`, `introduced`, `fixed`, `last_affected`, `severity`, `summary`, `modified_at`.
 - Linked to `cves` via `cve_id` so KEV, EPSS, `exploit_evidence`, and `cve_triage` enrich every package hit automatically.
+
+#### Linux Distro Advisories (Expanded in v0.6.0)
+Backport-aware verdicts now cover **7 Linux distribution families**: `ubuntu`, `debian`, `redhat`, `rocky`, `almalinux` (+ `centos` via RHEL), **`alpine`** (native `apk` comparator), and **`suse`** (SLES RPM).
 
 ---
 
@@ -155,10 +159,11 @@ bunyip --db "$BUNYIP_DB" resolve "F5 BIG-IP" --format json
 ```
 Returns `candidates[]` with `part`, `vendor`, `product`, `cpe`, `confidence`, `source`.
 
-### 3.5 Package & SBOM Queries / Ingest
+### 3.5 Package, WordPress Plugin & SBOM Queries / Ingest
 ```bash
-# Single package lookup
+# Single package or WordPress plugin lookup
 bunyip --db "$BUNYIP_DB" query --ecosystem npm --package lodash --version 4.17.20 --format json
+bunyip --db "$BUNYIP_DB" query --ecosystem wordpress-plugin --package elementor --version 3.18.0 --format json
 
 # Manifest / lockfile / CycloneDX SBOM / JSONL ingest
 bunyip --db "$BUNYIP_DB" ingest --from packages --format json package.json
@@ -166,6 +171,15 @@ bunyip --db "$BUNYIP_DB" ingest --from packages --format json requirements.txt
 bunyip --db "$BUNYIP_DB" ingest --from packages --format json go.mod
 bunyip --db "$BUNYIP_DB" ingest --from sbom --format json cyclonedx-bom.json
 ```
+
+### 3.5b Authenticated Windows UBR Patch-Level Queries (v0.6.0)
+When an authenticated check or banner exposes the exact 4-part Windows UBR patch level (`10.0.20348.2849`), evaluate it directly against NVD update ranges (excluding already-patched CVEs):
+```bash
+bunyip --db "$BUNYIP_DB" query --windows-build 10.0.20348.2849 --windows-kind server --format json
+# Also supported in --batch mode:
+echo '{"id":"w1","windows_build":"10.0.20348.2849","windows_kind":"server"}' | bunyip --db "$BUNYIP_DB" query --batch
+```
+Sets `"patch_evaluated": true` on the returned `assessments[]` entries. Passing a 3-part build (`10.0.20348`) falls back to unauthenticated release exposure.
 
 ### 3.6 Nuclei JSONL Ingest & Offline Enrichment
 ```bash

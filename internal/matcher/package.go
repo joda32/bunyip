@@ -210,6 +210,12 @@ func normalizeEcosystem(s string) string {
 		return "go"
 	case "maven", "java":
 		return "maven"
+	case "wordpress", "wp-plugin", "wordpress-plugin":
+		return "wordpress-plugin"
+	case "wp-theme", "wordpress-theme":
+		return "wordpress-theme"
+	case "drupal", "drupal-module":
+		return "drupal-module"
 	default:
 		return strings.ToLower(strings.TrimSpace(s))
 	}

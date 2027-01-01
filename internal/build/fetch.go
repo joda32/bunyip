@@ -552,8 +552,9 @@ const (
 	msfURL        = "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/" + msfFile
 	edbFile       = "files_exploits.csv"
 	edbURL        = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/" + edbFile
-	nucleiFile    = "nuclei-cves.json"
-	nucleiURL     = "https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/cves.json"
+	nucleiFile    = "nuclei-templates-main.zip"
+	nucleiURL     = "https://codeload.github.com/projectdiscovery/nuclei-templates/zip/refs/heads/main"
+	nucleiOldFile = "nuclei-cves.json"
 	ghPoCFile     = "poc-in-github-master.zip"
 	ghPoCURL      = "https://codeload.github.com/nomi-sec/PoC-in-GitHub/zip/refs/heads/master"
 	eolFile       = "endoflife-products-full.json"
@@ -576,10 +577,11 @@ func (f *Fetcher) SyncExploitDB(cache string) (string, error) {
 	return f.syncFile(cache, edbFile, firstNonEmpty(f.EDBURL, edbURL), "Exploit-DB index")
 }
 
-// SyncNuclei downloads ProjectDiscovery's nuclei-templates CVE index (MIT) into
-// cache and returns its path. Only template references and metadata are stored.
+// SyncNuclei downloads ProjectDiscovery's nuclei-templates repository zip (MIT)
+// into cache so the builder can extract CVE template tags, HTTP methods, and
+// endpoint paths. Only references and metadata are stored — never payloads.
 func (f *Fetcher) SyncNuclei(cache string) (string, error) {
-	return f.syncFile(cache, nucleiFile, firstNonEmpty(f.NucleiURL, nucleiURL), "Nuclei CVE template index")
+	return f.syncFile(cache, nucleiFile, firstNonEmpty(f.NucleiURL, nucleiURL), "Nuclei CVE templates archive")
 }
 
 // SyncGitHubPoCs downloads the nomi-sec/PoC-in-GitHub master zip into cache.
@@ -667,7 +669,12 @@ func (f *Fetcher) syncFile(cache, name, url, what string) (string, error) {
 // present, else "" (each source is optional on the offline path).
 func LocalMetasploit(dir string) string { return localIfExists(filepath.Join(dir, msfFile)) }
 func LocalExploitDB(dir string) string  { return localIfExists(filepath.Join(dir, edbFile)) }
-func LocalNuclei(dir string) string     { return localIfExists(filepath.Join(dir, nucleiFile)) }
+func LocalNuclei(dir string) string {
+	if p := localIfExists(filepath.Join(dir, nucleiFile)); p != "" {
+		return p
+	}
+	return localIfExists(filepath.Join(dir, nucleiOldFile))
+}
 func LocalGitHubPoCs(dir string) string { return localIfExists(filepath.Join(dir, ghPoCFile)) }
 func LocalProductEOL(dir string) string { return localIfExists(filepath.Join(dir, eolFile)) }
 func LocalCVEListV5(dir string) string  { return localIfExists(filepath.Join(dir, cvelistFile)) }

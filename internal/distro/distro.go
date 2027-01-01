@@ -86,12 +86,14 @@ type Scheme struct {
 var (
 	dpkgScheme = Scheme{version.ParseDeb, version.CompareDeb}
 	rpmScheme  = Scheme{version.ParseRPM, version.CompareRPM}
+	apkScheme  = Scheme{version.ParseAPK, version.CompareAPK}
 )
 
 // schemes maps advisory data keys to their package version ordering.
 var schemes = map[string]Scheme{
 	"debian": dpkgScheme, "ubuntu": dpkgScheme,
-	"redhat": rpmScheme, "rocky": rpmScheme, "almalinux": rpmScheme,
+	"redhat": rpmScheme, "rocky": rpmScheme, "almalinux": rpmScheme, "suse": rpmScheme,
+	"alpine": apkScheme,
 }
 
 func schemeFor(distro string) Scheme {

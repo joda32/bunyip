@@ -35,7 +35,8 @@ type Distro struct {
 }
 
 func (d Distro) compare(a, b string) (int, error) {
-	if d.scheme == "rpm" {
+	switch d.scheme {
+	case "rpm":
 		va, err := version.ParseRPM(a)
 		if err != nil {
 			return 0, err
@@ -45,16 +46,27 @@ func (d Distro) compare(a, b string) (int, error) {
 			return 0, err
 		}
 		return version.CompareRPM(va, vb), nil
+	case "apk":
+		va, err := version.ParseAPK(a)
+		if err != nil {
+			return 0, err
+		}
+		vb, err := version.ParseAPK(b)
+		if err != nil {
+			return 0, err
+		}
+		return version.CompareAPK(va, vb), nil
+	default:
+		va, err := version.ParseDeb(a)
+		if err != nil {
+			return 0, err
+		}
+		vb, err := version.ParseDeb(b)
+		if err != nil {
+			return 0, err
+		}
+		return version.CompareDeb(va, vb), nil
 	}
-	va, err := version.ParseDeb(a)
-	if err != nil {
-		return 0, err
-	}
-	vb, err := version.ParseDeb(b)
-	if err != nil {
-		return 0, err
-	}
-	return version.CompareDeb(va, vb), nil
 }
 
 // Distros is the supported set, keyed by our distro name.
@@ -94,6 +106,17 @@ var Distros = map[string]Distro{
 		standard:           regexp.MustCompile(`^AlmaLinux:(\d+)$`),
 		AdvisoryPrefixes:   []string{"ALSA-", "ALBA-", "ALEA-"},
 		releaseInVersion:   regexp.MustCompile(`[._+]el(\d+)`),
+		unfixedRelSpecific: true, fixedInRelease: true, scheme: "rpm",
+	},
+	"alpine": {
+		Name: "alpine", Ecosystem: "Alpine", RecordPrefix: "ALPINE-CVE-",
+		standard:           regexp.MustCompile(`^Alpine:v(\d+\.\d+)$`),
+		unfixedRelSpecific: true, fixedInRelease: true, scheme: "apk",
+	},
+	"suse": {
+		Name: "suse", Ecosystem: "SUSE", RecordPrefix: "",
+		standard:           regexp.MustCompile(`^SUSE:Linux Enterprise Server (\d+(?: SP\d+)?)$`),
+		AdvisoryPrefixes:   []string{"SUSE-SU-", "openSUSE-SU-"},
 		unfixedRelSpecific: true, fixedInRelease: true, scheme: "rpm",
 	},
 }

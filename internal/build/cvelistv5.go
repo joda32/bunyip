@@ -83,6 +83,95 @@ var cnaVendorAliases = map[string]string{
 	"eclipse_foundation":         "eclipse",
 	"spring_by_vmware":           "vmware",
 	"pivotal":                    "vmware",
+	"juniper_networks":           "juniper",
+	"juniper_networks_inc":       "juniper",
+	"ibm":                        "ibm",
+	"ibm_corporation":            "ibm",
+	"dell":                       "dell",
+	"dell_emc":                   "dell",
+	"hp":                         "hp",
+	"hp_inc":                     "hp",
+	"hewlett_packard_enterprise": "hpe",
+	"hpe":                        "hpe",
+	"huawei":                     "huawei",
+	"huawei_technologies":        "huawei",
+	"netapp":                     "netapp",
+	"aruba_networks":             "arubanetworks",
+	"mikrotik":                   "mikrotik",
+	"zyxel":                      "zyxel",
+	"qnap":                       "qnap",
+	"qnap_systems_inc":           "qnap",
+	"synology":                   "synology",
+	"ubiquiti":                   "ui",
+	"ubiquiti_inc":               "ui",
+	"siemens":                    "siemens",
+	"schneider_electric":         "schneider-electric",
+	"rockwell_automation":        "rockwellautomation",
+	"honeywell":                  "honeywell",
+	"moxa":                       "moxa",
+	"canonical":                  "canonical",
+	"suse":                       "suse",
+	"mozilla":                    "mozilla",
+	"google":                     "google",
+	"apple":                      "apple",
+	"zoom":                       "zoom",
+	"zoom_video_communications":  "zoom",
+	"okta":                       "okta",
+	"servicenow":                 "servicenow",
+	"splunk":                     "splunk",
+	"cloudflare":                 "cloudflare",
+	"nginx":                      "f5",
+	"watchguard":                 "watchguard",
+	"barracuda":                  "barracuda",
+	"trellix":                    "trellix",
+	"mcafee":                     "mcafee",
+	"symantec":                   "symantec",
+	"cyberark":                   "cyberark",
+	"beyondtrust":                "beyondtrust",
+	"nutanix":                    "nutanix",
+	"proxmox":                    "proxmox",
+	"rancher":                    "rancher",
+	"keycloak":                   "keycloak",
+	"kong":                       "konghq",
+	"wso2":                       "wso2",
+	"liferay":                    "liferay",
+	"kentico":                    "kentico",
+	"umbraco":                    "umbraco",
+	"moodle":                     "moodle",
+	"joomla":                     "joomla",
+	"joomla_project":             "joomla",
+	"prestashop":                 "prestashop",
+	"shopware":                   "shopware",
+	"typo3":                      "typo3",
+	"nextcloud":                  "nextcloud",
+	"owncloud":                   "owncloud",
+	"zimbra":                     "synacor",
+	"roundcube":                  "roundcube",
+	"dovecot":                    "dovecot",
+	"postfix":                    "postfix",
+	"exim":                       "exim",
+	"isc":                        "isc",
+	"openbsd":                    "openbsd",
+	"openssl":                    "openssl",
+	"postgresql":                 "postgresql",
+	"mariadb":                    "mariadb",
+	"mongodb":                    "mongodb",
+	"mongodb_inc":                "mongodb",
+	"redis":                      "redis",
+	"rabbitmq":                   "vmware",
+	"zabbix":                     "zabbix",
+	"nagios":                     "nagios",
+	"paessler":                   "paessler",
+	"gitea":                      "gitea",
+	"sonarsource":                "sonarsource",
+	"sonatype":                   "sonatype",
+	"jfrog":                      "jfrog",
+	"traefik":                    "traefik",
+	"envoyproxy":                 "envoyproxy",
+	"haproxy":                    "haproxy",
+	"caddy":                      "caddyserver",
+	"varnish":                    "varnish-cache",
+	"squid":                      "squid-cache",
 }
 
 // cnaSpecialRules handles well-known CNA product phrases whose wording differs
@@ -141,6 +230,8 @@ type cve5Container struct {
 type cve5Affected struct {
 	Vendor        string        `json:"vendor"`
 	Product       string        `json:"product"`
+	CollectionURL string        `json:"collectionURL"`
+	PackageName   string        `json:"packageName"`
 	CPEs          []string      `json:"cpes"`
 	DefaultStatus string        `json:"defaultStatus"`
 	Versions      []cve5Version `json:"versions"`
@@ -161,8 +252,9 @@ type cve5Rule struct {
 
 // CVEListV5Stats summarizes how much of the NVD configuration gap was filled.
 type CVEListV5Stats struct {
-	CVEsFilled int
-	RulesAdded int
+	CVEsFilled      int
+	RulesAdded      int
+	PluginRowsAdded int
 }
 
 // loadCVEListV5Fallback fills cve_configurations / cve_config_nodes / cve_matches
@@ -192,8 +284,13 @@ func loadCVEListV5Fallback(ctx context.Context, db *sql.DB, zipPath string, log 
 		return stats, nil
 	}
 
-	// Build in-memory product_index lookup for Tier 2 CNA resolution.
+	// Build in-memory product_index and NVD's own existing (vendor, product)
+	// vocabulary for Tier 2 CNA resolution without inventing non-NVD CPEs.
 	prodIdx, err := loadProductIndexMap(ctx, db)
+	if err != nil {
+		return stats, err
+	}
+	nvdVocab, err := loadNVDVocab(ctx, db)
 	if err != nil {
 		return stats, err
 	}
@@ -231,6 +328,15 @@ VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'OR', 0, 'OR', 0, 0, ?, ?)`)
 		return stats, err
 	}
 	defer matchStmt.Close()
+	pkgStmt, err := tx.PrepareContext(ctx, `
+INSERT INTO osv_packages
+  (advisory_id, cve_id, ecosystem, package, introduced, fixed, last_affected, severity, summary, modified_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, '', '', NULL)`)
+	if err != nil {
+		tx.Rollback()
+		return stats, err
+	}
+	defer pkgStmt.Close()
 
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
@@ -262,7 +368,16 @@ VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'OR', 0, 'OR', 0, 0, ?, ?)`)
 		if rec.Metadata.State != "" && rec.Metadata.State != "PUBLISHED" {
 			continue
 		}
-		rules := extractCVE5Rules(rec, prodIdx)
+		// Extract WordPress plugin/theme and Drupal module advisories into osv_packages.
+		for _, p := range extractPluginAdvisories(cveID, rec.Containers.CNA.Affected) {
+			if _, err := pkgStmt.ExecContext(ctx, cveID, cveID, p.ecosystem, p.pkg,
+				p.introduced, p.fixed, p.lastAffected); err != nil {
+				tx.Rollback()
+				return stats, err
+			}
+			stats.PluginRowsAdded++
+		}
+		rules := extractCVE5Rules(rec, prodIdx, nvdVocab)
 		if len(rules) == 0 {
 			continue
 		}
@@ -298,7 +413,8 @@ VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'OR', 0, 'OR', 0, 0, ?, ?)`)
 		return stats, err
 	}
 	if log != nil {
-		log("  CVEListV5 fallback: filled %d config-less CVEs (%d match rules)", stats.CVEsFilled, stats.RulesAdded)
+		log("  CVEListV5 fallback: filled %d config-less CVEs (%d match rules, %d WP/Drupal plugin rows)",
+			stats.CVEsFilled, stats.RulesAdded, stats.PluginRowsAdded)
 	}
 	return stats, nil
 }
@@ -366,7 +482,94 @@ func loadProductIndexMap(ctx context.Context, db *sql.DB) (map[string][]vpPair, 
 	return out, rows.Err()
 }
 
-func extractCVE5Rules(rec cve5Record, prodIdx map[string][]vpPair) []cve5Rule {
+func loadNVDVocab(ctx context.Context, db *sql.DB) (map[[2]string]bool, error) {
+	out := map[[2]string]bool{}
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT criteria_vendor, criteria_product FROM cve_matches WHERE criteria_part = 'a'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v, p string
+		if err := rows.Scan(&v, &p); err != nil {
+			return nil, err
+		}
+		out[[2]string{v, p}] = true
+	}
+	return out, rows.Err()
+}
+
+type pluginAdvRow struct {
+	ecosystem, pkg, introduced, fixed, lastAffected string
+}
+
+// extractPluginAdvisories converts CVEListV5 WordPress plugin/theme and Drupal
+// module entries (e.g. Patchstack/WPScan/Wordfence CNAs) into osv_packages rows.
+func extractPluginAdvisories(cveID string, affected []cve5Affected) []pluginAdvRow {
+	var out []pluginAdvRow
+	seen := map[[5]string]bool{}
+	for _, aff := range affected {
+		eco := pluginEcosystem(aff.CollectionURL)
+		if eco == "" {
+			continue
+		}
+		pkg := strings.ToLower(strings.TrimSpace(aff.PackageName))
+		if pkg == "" {
+			continue
+		}
+		for _, v := range aff.Versions {
+			status := strings.ToLower(strings.TrimSpace(v.Status))
+			if status == "" {
+				status = strings.ToLower(strings.TrimSpace(aff.DefaultStatus))
+			}
+			if status != "affected" {
+				continue
+			}
+			ver := cleanCNAVersion(v.Version)
+			lt := cleanCNAVersion(v.LessThan)
+			lte := cleanCNAVersion(v.LessThanOrEqual)
+			intro, fixed, lastAff := "0", "", ""
+			if ver != "" && ver != "*" && ver != "0" {
+				if lt != "" || lte != "" {
+					intro = ver
+				} else {
+					intro, lastAff = ver, ver
+				}
+			}
+			if lt != "" && lt != "*" {
+				fixed = lt
+			} else if lte != "" && lte != "*" {
+				lastAff = lte
+			}
+			if fixed == "" && lastAff == "" && intro == "0" {
+				continue
+			}
+			k := [5]string{eco, pkg, intro, fixed, lastAff}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, pluginAdvRow{eco, pkg, intro, fixed, lastAff})
+		}
+	}
+	return out
+}
+
+func pluginEcosystem(collectionURL string) string {
+	u := strings.ToLower(strings.TrimSpace(collectionURL))
+	switch {
+	case strings.Contains(u, "wordpress.org/plugins"):
+		return "wordpress-plugin"
+	case strings.Contains(u, "wordpress.org/themes"):
+		return "wordpress-theme"
+	case strings.Contains(u, "drupal.org/project"):
+		return "drupal-module"
+	default:
+		return ""
+	}
+}
+
+func extractCVE5Rules(rec cve5Record, prodIdx map[string][]vpPair, nvdVocab map[[2]string]bool) []cve5Rule {
 	var out []cve5Rule
 	seen := map[string]bool{}
 	add := func(m Match, src string) {
@@ -395,9 +598,10 @@ func extractCVE5Rules(rec cve5Record, prodIdx map[string][]vpPair) []cve5Rule {
 		return out
 	}
 
-	// Tier 2: CNA affected[] vendor/product resolved via curated hints or product_index.
+	// Tier 2: CNA affected[] vendor/product resolved via curated hints,
+	// product_index, or exact existing NVD (vendor, product) vocabulary.
 	for _, aff := range rec.Containers.CNA.Affected {
-		targets := resolveCNAAffected(aff.Vendor, aff.Product, prodIdx)
+		targets := resolveCNAAffected(aff.Vendor, aff.Product, prodIdx, nvdVocab)
 		if len(targets) == 0 {
 			continue
 		}
@@ -443,7 +647,7 @@ func rulesFromExplicitCPEs(aff cve5Affected) []Match {
 	return out
 }
 
-func resolveCNAAffected(vendor, product string, prodIdx map[string][]vpPair) []vpPair {
+func resolveCNAAffected(vendor, product string, prodIdx map[string][]vpPair, nvdVocab map[[2]string]bool) []vpPair {
 	nv := NormalizeProductKey(vendor)
 	np := NormalizeProductKey(product)
 	if np == "" || np == "n_a" || np == "unspecified" || np == "unknown" {
@@ -479,7 +683,23 @@ func resolveCNAAffected(vendor, product string, prodIdx map[string][]vpPair) []v
 				matched = append(matched, h)
 			}
 		}
-		return matched
+		if len(matched) > 0 {
+			return matched
+		}
+	}
+	// 4. Exact match against NVD's own existing (vendor, product) vocabulary
+	// (only when vendor is known and exact pair already exists in NVD).
+	if nv != "" && nv != "n_a" && nv != "unspecified" && len(nvdVocab) > 0 {
+		candidates := []string{
+			np,
+			strings.ReplaceAll(strings.ToLower(strings.TrimSpace(product)), " ", "_"),
+			strings.TrimPrefix(np, nv+"_"),
+		}
+		for _, cand := range candidates {
+			if cand != "" && nvdVocab[[2]string{nv, cand}] {
+				return []vpPair{{nv, cand}}
+			}
+		}
 	}
 	return nil
 }

@@ -70,8 +70,8 @@ and answers queries (`bunyip query` / `nmap` / `ingest`, on the offline side).
   CouchDB, cPanel, …). A curated HTTP app map identifies web apps behind a
   generic web server (WordPress, Drupal, Jenkins, …) from HTTP evidence.
 - **Distribution security advisories** (Ubuntu, Debian, RHEL, Rocky Linux,
-  AlmaLinux; CentOS via RHEL). Each candidate CVE for a distro-packaged service
-  is checked against the distribution's own fix data
+  AlmaLinux, Alpine, SUSE; CentOS via RHEL). Each candidate CVE for a
+  distro-packaged service is checked against the distribution's own fix data
   (`FIXED` / `VULNERABLE` / `FIX_AVAILABLE` / `NO_FIX`), removing backport false
   positives and adding CVEs NVD lacks data for.
 - **Windows build-level assessment.** `bunyip nmap` reads the build that
@@ -157,10 +157,9 @@ Requires Go 1.27+.
 ```bash
 make build          # -> bin/bunyip
 make test           # go test ./...   (no network access needed)
-make test-all       # Go tests + Python updater tests (incl. a real-data end-to-end test)
 
 # release archives into dist/ (override VERSION / PLATFORMS):
-make release VERSION=v0.3.0 PLATFORMS="linux/amd64 linux/arm64 darwin/arm64 windows/amd64"
+make release VERSION=v0.6.0 PLATFORMS="linux/amd64 linux/arm64 darwin/arm64 windows/amd64"
 ```
 
 `bunyip version` / `bunyip --version` prints the stamped version plus the

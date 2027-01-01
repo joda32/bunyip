@@ -238,12 +238,16 @@ func TestSyncEPSS(t *testing.T) {
 }
 
 func TestSyncExploitSources(t *testing.T) {
+	nucZip := makeZip(t, map[string][]byte{
+		"nuclei-templates-main/http/cves/2021/CVE-2021-41773.yaml": []byte("id: CVE-2021-41773\ninfo:\n  name: Apache\n  severity: critical\n  tags: cve,rce\n"),
+	})
+	nucZipBytes, _ := os.ReadFile(nucZip)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/modules_metadata_base.json":
 			w.Write([]byte(`{"m":{"fullname":"exploit/x","rank":600,"references":["CVE-2021-41773"]}}`))
-		case "/cves.json":
-			w.Write([]byte(`{"ID":"CVE-2021-41773","Info":{"Name":"Apache","Severity":"critical"},"file_path":"http/cves/2021/CVE-2021-41773.yaml"}` + "\n"))
+		case "/nuclei.zip":
+			w.Write(nucZipBytes)
 		default:
 			w.Write([]byte("id,codes,verified\n1,CVE-2021-41773,1\n"))
 		}
@@ -252,7 +256,7 @@ func TestSyncExploitSources(t *testing.T) {
 	f := testFetcher(t, srv)
 	f.MSFURL = srv.URL + "/modules_metadata_base.json"
 	f.EDBURL = srv.URL + "/files_exploits.csv"
-	f.NucleiURL = srv.URL + "/cves.json"
+	f.NucleiURL = srv.URL + "/nuclei.zip"
 	cache := t.TempDir()
 
 	mp, err := f.SyncMetasploit(cache)

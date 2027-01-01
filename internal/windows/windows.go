@@ -164,8 +164,9 @@ type Assessment struct {
 	Support        string              `json:"support,omitempty"`
 	EOL            string              `json:"eol,omitempty"`
 	EndOfLife      bool                `json:"end_of_life"`
-	// Applicable counts CVEs whose rules cover the unpatched build: they
-	// apply unless the host has the fixing update installed. Vulnerabilities
+	PatchEvaluated bool                `json:"patch_evaluated,omitempty"`
+	// Applicable counts CVEs whose rules cover the unpatched build (or the
+	// exact UBR patch level when PatchEvaluated is true). Vulnerabilities
 	// lists them (version_status MATCH) and the undetermined ones (UNKNOWN,
 	// with a reason).
 	Applicable      int             `json:"applicable"`
@@ -459,4 +460,152 @@ func (a Assessment) Platform() (matcher.Platform, error) {
 		p.Identities = append(p.Identities, c)
 	}
 	return p, nil
+}
+
+var exactUBRRe = regexp.MustCompile(`^(?:(\d+\.\d+)\.)?(\d{4,5})(?:\.(\d+))?$`)
+
+// AssessExact evaluates a directly supplied Windows build ("10.0.20348" or
+// "20348") OR a full authenticated UBR patch version ("10.0.20348.2849" or
+// "20348.2849"). When a 4-part UBR is given, NVD update-range rules are
+// evaluated against the exact patch level so earlier fixed CVEs are excluded.
+func (a *Assessor) AssessExact(ctx context.Context, rawVersion, kind string) ([]Assessment, error) {
+	m := exactUBRRe.FindStringSubmatch(strings.TrimSpace(rawVersion))
+	if m == nil {
+		return nil, fmt.Errorf("invalid Windows build %q (expected e.g. 10.0.20348 or 10.0.20348.2849)", rawVersion)
+	}
+	nt, buildStr, ubr := m[1], m[2], m[3]
+	build, err := strconv.Atoi(buildStr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Windows build %q: %w", rawVersion, err)
+	}
+	if nt == "" {
+		nt = ntVersion(build)
+	}
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind != "" && kind != Server && kind != Client {
+		return nil, fmt.Errorf("invalid --windows-kind %q (use server or client)", kind)
+	}
+	// 3-part build (no UBR): reuse unauthenticated build-level assessment.
+	if ubr == "" {
+		ev := &Evidence{
+			Build:          build,
+			ProductVersion: nt + "." + buildStr,
+			Sources:        []string{"supplied --windows-build " + rawVersion},
+			Kind:           kind,
+		}
+		if kind != "" {
+			ev.KindSource = "supplied --windows-kind " + kind
+		}
+		return a.Assess(ctx, ev)
+	}
+
+	fullUBR := nt + "." + buildStr + "." + ubr
+	rows := a.builds[build]
+	if len(rows) == 0 {
+		return []Assessment{{
+			Status: Unmapped, Build: build, ProductVersion: fullUBR,
+			Evidence: []string{"supplied --windows-build " + rawVersion}, PatchEvaluated: true,
+			Vulnerabilities: []CVERef{},
+			Notes:           []string{fmt.Sprintf("Not assessed: build %d is not in the Windows build map.", build)},
+		}}, nil
+	}
+	if kind != "" {
+		var kept []database.WindowsBuild
+		for _, r := range rows {
+			if r.Kind == kind {
+				kept = append(kept, r)
+			}
+		}
+		if len(kept) > 0 {
+			rows = kept
+		}
+	}
+	conf := identity.High
+	if len(rows) > 1 {
+		conf = identity.Medium
+	}
+	var out []Assessment
+	for _, r := range rows {
+		as, err := a.assessExactRelease(ctx, r, fullUBR, conf, rawVersion)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, as)
+	}
+	return out, nil
+}
+
+func (a *Assessor) assessExactRelease(ctx context.Context, r database.WindowsBuild, fullUBR string, conf identity.Confidence, raw string) (Assessment, error) {
+	// Query only with the exact UBR (not the unpatched release identity), so
+	// NVD range bounds "< 10.0.20348.2340" cleanly exclude patched CVEs.
+	var cands []identity.Candidate
+	seen := map[string]bool{}
+	for _, s := range r.CPEs {
+		c, err := cpe.Parse(s)
+		if err != nil {
+			return Assessment{}, err
+		}
+		attrs := c.Attributes()
+		attrs[3] = fullUBR
+		attrs[9] = "x64"
+		exactCPE, err := cpe.Parse("cpe:2.3:" + strings.Join(attrs, ":"))
+		if err != nil {
+			return Assessment{}, err
+		}
+		if !seen[exactCPE.String()] {
+			seen[exactCPE.String()] = true
+			cands = append(cands, identity.Candidate{
+				CPE: exactCPE, Confidence: conf, Source: "windows-ubr",
+				Reason: fmt.Sprintf("Authenticated Windows build %s (%s)", fullUBR, r.Name),
+			})
+		}
+	}
+	res, err := a.engine.Query(ctx, cands, nil)
+	if err != nil {
+		return Assessment{}, err
+	}
+	as := Assessment{
+		Status: Assessed, Build: r.Build, ProductVersion: fullUBR,
+		Evidence: []string{"supplied --windows-build " + raw},
+		Release:  r.Name, Kind: r.Kind, Confidence: conf,
+		Support: r.Support, EOL: r.EOL, PatchEvaluated: true,
+		Vulnerabilities: []CVERef{}, Result: res,
+	}
+	for _, c := range cands {
+		as.CPEs = append(as.CPEs, c.CPE.String())
+	}
+	if eol, err := time.Parse("2006-01-02", r.EOL); err == nil && !distro.Now().Before(eol) {
+		as.EndOfLife = true
+	}
+	for _, v := range res.Vulnerabilities {
+		ref := CVERef{CVE: v.CVE, Severity: v.Severity, CVSS: v.CVSS, Published: v.PublishedAt,
+			KnownExploited: v.KnownExploited, KnownRansomware: v.KnownRansomware, KEVDateAdded: v.KEVDateAdded,
+			PublicExploit: v.PublicExploit, VersionStatus: string(v.VersionStatus), MatchedCPE: v.MatchedCPE}
+		if v.VersionStatus != version.Match {
+			as.Undetermined++
+			if len(v.MatchedRules) > 0 {
+				ref.Reason = v.MatchedRules[0].Reason
+			}
+			as.Vulnerabilities = append(as.Vulnerabilities, ref)
+			continue
+		}
+		as.Applicable++
+		if v.KnownExploited {
+			as.KnownExploited++
+		}
+		if v.PublicExploit {
+			as.PublicExploit++
+		}
+		if v.Severity == "CRITICAL" {
+			as.Critical++
+		}
+		as.Vulnerabilities = append(as.Vulnerabilities, ref)
+	}
+	as.Notes = []string{
+		fmt.Sprintf("Exact UBR patch level %s evaluated against NVD update ranges; CVEs fixed in earlier updates are excluded.", fullUBR),
+	}
+	if r.Kind == Client {
+		as.Notes = append(as.Notes, archNote)
+	}
+	return as, nil
 }
