@@ -20,6 +20,14 @@ in this repository):
   technology->CPE map is derived from its `cpe` fields by
   scripts/gen_http_tech.py and is fetched/generated at build time; it is not
   distributed as part of this source tree.
+- Metasploit Framework module metadata
+  (https://github.com/rapid7/metasploit-framework) — BSD-3-Clause; references
+  and module metadata only, fetched at build time.
+- Exploit-DB index (https://gitlab.com/exploit-database/exploitdb) — GPL-2.0;
+  references and metadata only, fetched at build time and not shipped.
+- ProjectDiscovery Nuclei Templates CVE index
+  (https://github.com/projectdiscovery/nuclei-templates) — MIT; template
+  references and metadata only, fetched at build time.
 
 Nmap's service-probe database, when used by `bunyip-update review-products`,
 is read from the local Nmap installation and is not redistributed here.

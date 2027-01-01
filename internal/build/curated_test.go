@@ -27,6 +27,31 @@ func TestLoadCuratedRealFiles(t *testing.T) {
 	if ha, err := LoadHTTPApps("../../data/http_apps.json"); err != nil || len(ha) == 0 {
 		t.Fatalf("http_apps: %d %v", len(ha), err)
 	}
+	if ht, err := LoadCuratedHTTPTech("../../data/http_tech_curated.json"); err != nil || len(ht) < 100 {
+		t.Fatalf("http_tech_curated: %d %v", len(ht), err)
+	}
+}
+
+func TestMergeHTTPTech(t *testing.T) {
+	derived := []HTTPTechRow{
+		{Name: "WordPress", Vendor: "wordpress", Product: "wordpress", Source: "generated:webappanalyzer"},
+		{Name: "Custom", Vendor: "acme", Product: "custom", Source: "generated:webappanalyzer"},
+	}
+	curated := []HTTPTechRow{
+		{Name: "WordPress", Vendor: "wordpress", Product: "wordpress", Source: "curated:test"},
+		{Name: "SAP NetWeaver", Vendor: "sap", Product: "netweaver", Source: "curated:test"},
+		{Name: "SAP NetWeaver", Vendor: "sap", Product: "netweaver_as_java", Source: "curated:test"},
+	}
+	merged := MergeHTTPTech(derived, curated)
+	if len(merged) != 4 {
+		t.Fatalf("merged = %d: %+v", len(merged), merged)
+	}
+	// Curated wins when both define the same (name, vendor, product).
+	for _, r := range merged {
+		if r.Name == "WordPress" && r.Source != "curated:test" {
+			t.Errorf("expected curated precedence for WordPress, got %+v", r)
+		}
+	}
 }
 
 // TestLoadCuratedEmbedded verifies the "embedded:<name>" default source loads
@@ -47,7 +72,7 @@ func TestLoadCuratedEmbedded(t *testing.T) {
 	for _, src := range []string{
 		"embedded:distro_packages.json", "embedded:distro_releases.json",
 		"embedded:windows_builds.json", "embedded:product_names.json",
-		"embedded:http_apps.json",
+		"embedded:http_apps.json", "embedded:http_tech_curated.json",
 	} {
 		if _, err := curatedData(src); err != nil {
 			t.Errorf("%s: %v", src, err)

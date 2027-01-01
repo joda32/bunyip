@@ -37,6 +37,8 @@
     {"build": 26100, "kind": "server", "name": "Windows Server 2025", "cpes": ["windows_server_2025:-:*"],
      "eol": "2034-10-10", "support": "extended support until 2034-10-10"},
     {"build": 26100, "kind": "client", "name": "Windows 11 24H2", "cpes": ["windows_11_24h2:-:*"],
-     "eol": "2027-10-12", "support": "Home/Pro until 2026-10-13; Enterprise until 2027-10-12"}
+     "eol": "2027-10-12", "support": "Home/Pro until 2026-10-13; Enterprise until 2027-10-12"},
+    {"build": 26200, "kind": "client", "name": "Windows 11 25H2", "cpes": ["windows_11_25h2:-:*"],
+     "eol": "2028-10-10", "support": "Home/Pro until 2027-10-12; Enterprise until 2028-10-10"}
   ]
 }

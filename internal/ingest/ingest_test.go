@@ -71,3 +71,18 @@ func TestScanDefaultPort(t *testing.T) {
 		t.Errorf("default port = %d, want 80", scan.Hosts[0].Ports[0].PortID)
 	}
 }
+
+func TestScanMultiCPETech(t *testing.T) {
+	tm := BuildTechMap([]database.HTTPTechEntry{
+		{Name: "SAP NetWeaver", Vendor: "sap", Product: "netweaver"},
+		{Name: "SAP NetWeaver", Vendor: "sap", Product: "netweaver_as_java"},
+	})
+	scan, unmapped := Scan([]Target{{Address: "10.0.0.1", Port: 50000, Techs: []Tech{{Name: "sap netweaver", Version: "7.50"}}}}, tm)
+	if len(unmapped) != 0 || len(scan.Hosts) != 1 || len(scan.Hosts[0].Ports) != 1 {
+		t.Fatalf("unexpected scan: %+v unmapped=%v", scan, unmapped)
+	}
+	cpes := scan.Hosts[0].Ports[0].Service.CPEs
+	if len(cpes) != 2 || cpes[0] != "cpe:/a:sap:netweaver:7.50" || cpes[1] != "cpe:/a:sap:netweaver_as_java:7.50" {
+		t.Errorf("expected both CPEs, got %v", cpes)
+	}
+}

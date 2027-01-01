@@ -299,7 +299,7 @@ func TestErrors(t *testing.T) {
 		{"malformed 2.3 cpe", []string{"--db", db, "query", "--cpe", "cpe:2.3:a:apache"}, exitError, "malformed CPE"},
 		{"insufficient identity", []string{"--db", db, "query", "--cpe", "cpe:/a:apache"}, exitError, "insufficient identity"},
 		{"unsupported format", []string{"--db", db, "query", "--cpe", "cpe:/a:a:b:1", "--format", "xml"}, exitUsage, "unsupported format"},
-		{"missing --cpe", []string{"--db", db, "query"}, exitUsage, "--cpe is required"},
+		{"missing --cpe or --product", []string{"--db", db, "query"}, exitUsage, "--cpe or --product"},
 		{"unknown command", []string{"--db", db, "scan"}, exitUsage, "unknown command"},
 		{"unknown db subcommand", []string{"--db", db, "db", "drop"}, exitUsage, "unknown subcommand"},
 		{"missing db subcommand", []string{"--db", db, "db"}, exitUsage, "subcommand required"},
@@ -866,5 +866,90 @@ func TestPullOptionsRequireSignatureWithKey(t *testing.T) {
 	}
 	if _, err := pullOptions(filepath.Join(dir, "missing.pub"), false); err == nil {
 		t.Error("a missing key file must fail before downloading")
+	}
+}
+
+func TestQueryProduct(t *testing.T) {
+	db := initDB(t)
+	// Direct vendor:product shorthand and explicit --vendor + --product + --version.
+	r := cli("--db", db, "query", "--product", "apache:http_server", "--version", "2.4.49", "--format", "json")
+	if r.code != exitOK {
+		t.Fatalf("vendor:product exit %d: %s", r.code, r.stderr)
+	}
+	var doc jsonDoc
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
+		t.Fatalf("json: %v", err)
+	}
+	if len(doc.Result.Vulnerabilities) != 5 || doc.Result.Vulnerabilities[0].CVE != "CVE-0000-0001" {
+		t.Errorf("unexpected vulns: %+v", doc.Result.Vulnerabilities)
+	}
+
+	// Alias resolution works via --product (nginx -> f5:nginx via alias in synthetic fixture).
+	r2 := cli("--db", db, "query", "--product", "nginx", "--version", "1.20.1", "--format", "json")
+	if r2.code != exitOK || !strings.Contains(r2.stdout, "CVE-0000-0101") {
+		t.Fatalf("alias product query: exit %d\n%s\n%s", r2.code, r2.stdout, r2.stderr)
+	}
+
+	// http_tech resolution using the windows fixture (has WordPress + PHP in http_tech).
+	wdb := filepath.Join(t.TempDir(), "win.sqlite")
+	if r := cli("--db", wdb, "db", "init", "--fixture", "../../testdata/fixtures/windows.json"); r.code != exitOK {
+		t.Fatalf("init: %s", r.stderr)
+	}
+	r3 := cli("--db", wdb, "query", "--product", "PHP", "--version", "8.2.7", "--format", "json")
+	if r3.code != exitOK || !strings.Contains(r3.stdout, "CVE-0000-0940") {
+		t.Fatalf("http_tech product query: exit %d\n%s\n%s", r3.code, r3.stdout, r3.stderr)
+	}
+
+	// Validation: both --cpe and --product, or neither, must fail with exitUsage.
+	if r := cli("--db", db, "query", "--cpe", "cpe:/a:a:b:1", "--product", "b"); r.code != exitUsage {
+		t.Errorf("both --cpe and --product: exit %d", r.code)
+	}
+	if r := cli("--db", db, "query", "--cpe", "cpe:/a:a:b:1", "--version", "1"); r.code != exitUsage {
+		t.Errorf("--version with --cpe: exit %d", r.code)
+	}
+}
+
+func TestCVECommand(t *testing.T) {
+	db := initDB(t)
+	r := cli("--db", db, "cve", "cve-0000-0001", "CVE-9999-9999", "--with-products", "--format", "json")
+	if r.code != exitOK {
+		t.Fatalf("cve json exit %d: %s", r.code, r.stderr)
+	}
+	var doc struct {
+		OutputVersion string `json:"output_version"`
+		CVEs          []struct {
+			CVE                  string `json:"cve"`
+			Found                bool   `json:"found"`
+			KnownExploited       bool   `json:"known_exploited"`
+			PublicExploit        bool   `json:"public_exploit"`
+			HasCPEConfigurations bool   `json:"has_cpe_configurations"`
+			Priority             string `json:"priority"`
+			AffectedProducts     []struct {
+				Vendor  string `json:"vendor"`
+				Product string `json:"product"`
+			} `json:"affected_products"`
+		} `json:"cves"`
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
+		t.Fatalf("cve json: %v\n%s", err, r.stdout)
+	}
+	if len(doc.CVEs) != 2 || !doc.CVEs[0].Found || !doc.CVEs[0].KnownExploited || !doc.CVEs[0].PublicExploit ||
+		!doc.CVEs[0].HasCPEConfigurations || doc.CVEs[0].Priority != "act" ||
+		len(doc.CVEs[0].AffectedProducts) == 0 || doc.CVEs[0].AffectedProducts[0].Vendor != "apache" {
+		t.Errorf("unexpected first CVE record: %+v", doc.CVEs)
+	}
+	if doc.CVEs[1].Found || doc.CVEs[1].CVE != "CVE-9999-9999" {
+		t.Errorf("unexpected missing CVE record: %+v", doc.CVEs[1])
+	}
+
+	rt := cli("--db", db, "cve", "CVE-0000-0001")
+	if rt.code != exitOK || !strings.Contains(rt.stdout, "CVE-0000-0001") || !strings.Contains(rt.stdout, "CISA KEV:       YES") {
+		t.Errorf("cve text: exit %d\n%s", rt.code, rt.stdout)
+	}
+	if bad := cli("--db", db, "cve", "not-a-cve"); bad.code != exitError {
+		t.Errorf("bad cve id: exit %d", bad.code)
+	}
+	if none := cli("--db", db, "cve"); none.code != exitUsage {
+		t.Errorf("missing cve id: exit %d", none.code)
 	}
 }

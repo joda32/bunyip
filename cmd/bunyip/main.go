@@ -49,10 +49,14 @@ Usage:
   bunyip [--db PATH] [--debug] <command> [options]
 
 Commands:
-  query --cpe CPE [--format text|json]   find candidate CVEs for a CPE (2.2 or 2.3)
-        [--distro NAME [--package-version VER]]  also evaluate distribution advisories
-                                         (ubuntu, debian, redhat, rocky, almalinux, centos)
+  query (--cpe CPE | --product NAME [--vendor V] [--version VER]) [--format text|json]
+        [--distro NAME [--package-version VER]]  find candidate CVEs for a CPE or product/version
+                                         (distros: ubuntu, debian, redhat, rocky, almalinux, centos)
+  cve CVE-ID [CVE-ID...] [--format text|json] [--with-products]
+                                         look up offline CVE details, KEV, EPSS and exploit intel
   nmap FILE [--format text|json]         assess services in Nmap XML output (-oX); FILE "-" = stdin
+  ingest --from httpx|webanalyze FILE [--format text|json]
+                                         assess web technologies from httpx (-td -json) or webanalyze
   nse --request FILE                     answer a request from nse/bunyip.nse (JSON in, JSON out)
   info [--format text|json]              show database provenance and age
   update                                 fetch all sources and (re)build --db (auto-runs on first
@@ -142,7 +146,6 @@ type globals struct {
 func (g *globals) register(fs *flag.FlagSet) {
 	fs.StringVar(&g.db, "db", g.db, "database file")
 	fs.BoolVar(&g.debug, "debug", g.debug, "explain matching decisions")
-	fs.BoolVar(&g.version, "version", g.version, "print the bunyip version and exit")
 }
 
 // usageError marks errors that should print usage and exit 2.
@@ -154,6 +157,7 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	g := &globals{db: defaultDBPath(), dbExplicit: os.Getenv("BUNYIP_DB") != ""}
 	fs := newFlagSet("bunyip", stderr)
 	g.register(fs)
+	fs.BoolVar(&g.version, "version", g.version, "print the bunyip version and exit")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -177,6 +181,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 	switch rest[0] {
 	case "query":
 		err = cmdQuery(ctx, g, rest[1:], stdout, stderr)
+	case "cve":
+		err = cmdCVE(ctx, g, rest[1:], stdout, stderr)
 	case "nmap":
 		err = cmdNmap(ctx, g, rest[1:], stdin, stdout, stderr)
 	case "ingest":
@@ -251,6 +257,9 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	fs := newFlagSet("query", stderr)
 	g.register(fs)
 	cpeArg := fs.String("cpe", "", "CPE 2.3 formatted string or CPE 2.2 URI")
+	productArg := fs.String("product", "", "product name (e.g. 'SAP NetWeaver', 'WordPress', or 'vendor:product')")
+	vendorArg := fs.String("vendor", "", "optional vendor name when using --product")
+	versionArg := fs.String("version", "", "optional product version when using --product")
 	formatArg := fs.String("format", "text", "output format: text or json")
 	distroArg := fs.String("distro", "", "distribution the software was installed from (ubuntu, debian, redhat, rocky, almalinux, centos)")
 	pkgVerArg := fs.String("package-version", "", "installed distribution package version, e.g. 1:9.6p1-3ubuntu13.18")
@@ -261,8 +270,13 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	if err != nil {
 		return usageError{err.Error()}
 	}
-	if strings.TrimSpace(*cpeArg) == "" {
-		return usageError{"query: --cpe is required"}
+	hasCPE := strings.TrimSpace(*cpeArg) != ""
+	hasProduct := strings.TrimSpace(*productArg) != ""
+	if hasCPE == hasProduct {
+		return usageError{"query: give exactly one of --cpe or --product"}
+	}
+	if !hasProduct && (strings.TrimSpace(*vendorArg) != "" || strings.TrimSpace(*versionArg) != "") {
+		return usageError{"query: --vendor and --version require --product"}
 	}
 	din, err := distroInput(*distroArg, *pkgVerArg)
 	if err != nil {
@@ -280,7 +294,12 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	if err != nil {
 		return err
 	}
-	res, err := engine.QueryCPE(ctx, *cpeArg, din)
+	var res *matcher.Result
+	if hasCPE {
+		res, err = engine.QueryCPE(ctx, *cpeArg, din)
+	} else {
+		res, err = engine.QueryProduct(ctx, *productArg, *vendorArg, *versionArg, din)
+	}
 	if err != nil {
 		return err
 	}
@@ -298,6 +317,55 @@ func cmdQuery(ctx context.Context, g *globals, args []string, stdout, stderr io.
 		return output.WriteJSON(stdout, res, info, g.debug)
 	}
 	return output.WriteText(stdout, res)
+}
+
+func cmdCVE(ctx context.Context, g *globals, args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("cve", stderr)
+	g.register(fs)
+	formatArg := fs.String("format", "text", "output format: text or json")
+	withProducts := fs.Bool("with-products", false, "also list affected products from cve_matches (slower on full DBs)")
+	var ids []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return err
+			}
+			return usageError{err.Error()}
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		ids = append(ids, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+	if len(ids) == 0 {
+		return usageError{"cve: at least one CVE ID is required"}
+	}
+	format, err := output.ParseFormat(*formatArg)
+	if err != nil {
+		return usageError{err.Error()}
+	}
+	store, err := g.openStore(ctx, stderr)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	engine, err := matcher.New(ctx, store)
+	if err != nil {
+		return err
+	}
+	recs, err := engine.LookupCVEs(ctx, ids, *withProducts)
+	if err != nil {
+		return err
+	}
+	if format == output.JSON {
+		info, err := databaseInfo(ctx, store)
+		if err != nil {
+			return err
+		}
+		return output.WriteCVEJSON(stdout, recs, info)
+	}
+	return output.WriteCVEText(stdout, recs)
 }
 
 // cmdNmap assesses every open, fingerprinted service in an Nmap XML file.
@@ -463,12 +531,14 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	windowsPath := fs.String("windows-builds", "embedded:windows_builds.json", "curated Windows build map")
 	productNamesPath := fs.String("product-names", "embedded:product_names.json", "curated Nmap product names")
 	httpAppsPath := fs.String("http-apps", "embedded:http_apps.json", "curated HTTP application fingerprints")
+	httpTechCuratedPath := fs.String("http-tech-curated", "embedded:http_tech_curated.json", "curated enterprise technology -> CPE map")
 	webappanalyzer := fs.String("webappanalyzer", "", "webappanalyzer technologies dir (derive http_tech); empty to skip")
 	noEPSS := fs.Bool("no-epss", false, "build without FIRST EPSS scores")
 	epssPath := fs.String("epss", "", "EPSS CSV snapshot (gzipped); default: fetched (--cache) or found in --offline-from")
-	noExploits := fs.Bool("no-exploits", false, "build without Metasploit/Exploit-DB exploit references")
+	noExploits := fs.Bool("no-exploits", false, "build without Metasploit/Exploit-DB/Nuclei exploit references")
 	msfPath := fs.String("metasploit", "", "Metasploit modules_metadata_base.json; default: fetched or found in --offline-from")
 	edbPath := fs.String("exploitdb", "", "Exploit-DB files_exploits.csv; default: fetched or found in --offline-from")
+	nucleiPath := fs.String("nuclei", "", "Nuclei templates cves.json index; default: fetched or found in --offline-from")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return err
@@ -511,6 +581,11 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 					return err
 				}
 			}
+			if *nucleiPath == "" {
+				if *nucleiPath, err = fetcher.SyncNuclei(*cache); err != nil {
+					return err
+				}
+			}
 		}
 	} else {
 		if feeds, err = build.LocalFeeds(*offlineFrom); err != nil {
@@ -530,6 +605,9 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 			if *edbPath == "" {
 				*edbPath = build.LocalExploitDB(*offlineFrom)
 			}
+			if *nucleiPath == "" {
+				*nucleiPath = build.LocalNuclei(*offlineFrom)
+			}
 		}
 	}
 	bopts := build.Options{AllowSmall: *allowSmall, Log: logf}
@@ -545,11 +623,18 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 	if bopts.HTTPApps, err = build.LoadHTTPApps(*httpAppsPath); err != nil {
 		return err
 	}
-	if *webappanalyzer != "" {
-		if bopts.HTTPTech, err = build.DeriveHTTPTech(*webappanalyzer); err != nil {
+	var curatedTech, derivedTech []build.HTTPTechRow
+	if *httpTechCuratedPath != "" {
+		if curatedTech, err = build.LoadCuratedHTTPTech(*httpTechCuratedPath); err != nil {
 			return err
 		}
 	}
+	if *webappanalyzer != "" {
+		if derivedTech, err = build.DeriveHTTPTech(*webappanalyzer); err != nil {
+			return err
+		}
+	}
+	bopts.HTTPTech = build.MergeHTTPTech(derivedTech, curatedTech)
 	if *epssPath != "" {
 		epss, err := build.LoadEPSS(*epssPath)
 		if err != nil {
@@ -570,6 +655,13 @@ func cmdBuild(ctx context.Context, g *globals, args []string, stdout, stderr io.
 			return err
 		}
 		bopts.Exploits = append(bopts.Exploits, edb...)
+	}
+	if *nucleiPath != "" {
+		nuc, err := build.LoadNuclei(*nucleiPath)
+		if err != nil {
+			return err
+		}
+		bopts.Exploits = append(bopts.Exploits, nuc...)
 	}
 	if !*noDistro {
 		if bopts.PackageMap, err = build.LoadPackageMap(*pkgMapPath); err != nil {
@@ -841,6 +933,7 @@ type InfoJSON struct {
 	Synthetic       bool              `json:"synthetic"`     // test data, not real vulnerability information
 	CVEs            int64             `json:"cves"`
 	CVEsWithoutCPE  int64             `json:"cves_without_cpe_data"` // can never match a query
+	Tables          map[string]int64  `json:"tables,omitempty"`
 	Metadata        map[string]string `json:"metadata"`
 }
 
@@ -864,7 +957,9 @@ func writeInfoJSON(ctx context.Context, store *database.Store, m map[string]stri
 	if err != nil {
 		return err
 	}
+	out.Tables = make(map[string]int64, len(st.Tables))
 	for _, t := range st.Tables {
+		out.Tables[t.Table] = t.Rows
 		if t.Table == "cves" {
 			out.CVEs = t.Rows
 		}

@@ -17,6 +17,7 @@ package matcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -238,10 +239,11 @@ func (v Vulnerability) distroFixed() bool { return v.Distro != nil && v.Distro.S
 
 // Evidence is a public exploit reference.
 type Evidence struct {
-	Source        string `json:"source"`
-	Reference     string `json:"reference"`
-	ReferenceType string `json:"reference_type,omitempty"`
-	Verified      bool   `json:"verified"`
+	Source        string          `json:"source"`
+	Reference     string          `json:"reference"`
+	ReferenceType string          `json:"reference_type,omitempty"`
+	Verified      bool            `json:"verified"`
+	Metadata      json.RawMessage `json:"metadata,omitempty"`
 }
 
 // MatchedRule is a rule that contributed to a vulnerability result.
@@ -601,13 +603,45 @@ func enrich(v *Vulnerability, c database.CVE, kev map[string]database.KEVEntry, 
 		score, pct := e.Score, e.Percentile
 		v.EPSSScore, v.EPSSPercentile = &score, &pct
 	}
-	for _, e := range evidence {
-		v.ExploitEvidence = append(v.ExploitEvidence, Evidence{e.Source, e.Reference, e.ReferenceType, e.Verified})
+	ranked := slices.Clone(evidence)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if ra, rb := exploitSourceRank(a.Source), exploitSourceRank(b.Source); ra != rb {
+			return ra < rb
+		}
+		if a.Verified != b.Verified {
+			return a.Verified
+		}
+		return a.Reference < b.Reference
+	})
+	for _, e := range ranked {
+		var meta json.RawMessage
+		if e.MetadataJSON != "" && json.Valid([]byte(e.MetadataJSON)) {
+			meta = json.RawMessage(e.MetadataJSON)
+		}
+		v.ExploitEvidence = append(v.ExploitEvidence, Evidence{e.Source, e.Reference, e.ReferenceType, e.Verified, meta})
 		if !slices.Contains(v.ExploitSources, e.Source) {
 			v.ExploitSources = append(v.ExploitSources, e.Source)
 		}
 	}
 	v.PublicExploit = len(v.ExploitEvidence) > 0
+}
+
+// exploitSourceRank orders exploit evidence from highest-signal curated
+// templates/modules to generic NVD references.
+func exploitSourceRank(source string) int {
+	switch source {
+	case "nuclei":
+		return 0
+	case "metasploit":
+		return 1
+	case "exploit-db":
+		return 2
+	case "nvd-reference":
+		return 4
+	default:
+		return 3
+	}
 }
 
 // sortVulnerabilities applies the transparent priority policy:

@@ -196,7 +196,11 @@ func flags(v matcher.Vulnerability, r *matcher.Result) string {
 	case v.Applicability == matcher.Conditional:
 		f = append(f, "CONDITIONAL")
 	case v.Platform != "":
-		f = append(f, "Windows platform confirmed")
+		if strings.Contains(v.Platform, "Windows") {
+			f = append(f, "Windows platform confirmed")
+		} else {
+			f = append(f, "platform confirmed")
+		}
 	}
 	if v.MatchedCPE != "" && len(r.Identities) > 0 && v.MatchedCPE != r.Identities[0].CPE {
 		f = append(f, "via alias, "+string(v.MatchConfidence))

@@ -398,6 +398,79 @@ func DeriveHTTPTech(techDir string) ([]HTTPTechRow, error) {
 	return rows, nil
 }
 
+// LoadCuratedHTTPTech reads data/http_tech_curated.json, validating each
+// vendor:product against CPE syntax.
+func LoadCuratedHTTPTech(path string) ([]HTTPTechRow, error) {
+	var doc struct {
+		Source string `json:"source"`
+		Tech   []struct {
+			Name string   `json:"name"`
+			CPEs []string `json:"cpes"`
+		} `json:"tech"`
+	}
+	if err := readJSON(path, &doc); err != nil {
+		return nil, err
+	}
+	if doc.Source == "" {
+		return nil, fmt.Errorf("%s: missing source", path)
+	}
+	var rows []HTTPTechRow
+	seen := map[[3]string]bool{}
+	for i, t := range doc.Tech {
+		where := fmt.Sprintf("%s: tech[%d]", path, i)
+		if strings.TrimSpace(t.Name) == "" || len(t.CPEs) == 0 {
+			return nil, fmt.Errorf("%s: name and >=1 cpes required", where)
+		}
+		for _, vp := range t.CPEs {
+			parts := strings.Split(vp, ":")
+			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+				return nil, fmt.Errorf("%s: %q must be vendor:product", where, vp)
+			}
+			c, err := cpe.ParsePattern(fmt.Sprintf("cpe:2.3:a:%s:%s:*:*:*:*:*:*:*:*", parts[0], parts[1]))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %q: %w", where, vp, err)
+			}
+			key := [3]string{strings.ToLower(t.Name), c.Vendor, c.Product}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			rows = append(rows, HTTPTechRow{t.Name, c.Vendor, c.Product, doc.Source})
+		}
+	}
+	return rows, nil
+}
+
+// MergeHTTPTech combines webappanalyzer-derived rows with first-party curated
+// enterprise rows, deduplicating on (lower(name), vendor, product). Curated
+// entries take precedence when the same triple exists in both.
+func MergeHTTPTech(derived, curated []HTTPTechRow) []HTTPTechRow {
+	seen := map[[3]string]bool{}
+	var out []HTTPTechRow
+	add := func(rows []HTTPTechRow) {
+		for _, r := range rows {
+			k := [3]string{strings.ToLower(r.Name), r.Vendor, r.Product}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, r)
+		}
+	}
+	add(curated)
+	add(derived)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		if out[i].Vendor != out[j].Vendor {
+			return out[i].Vendor < out[j].Vendor
+		}
+		return out[i].Product < out[j].Product
+	})
+	return out
+}
+
 // curatedData returns the bytes for a curated-data source. A path of the form
 // "embedded:<name>" resolves to the first-party file compiled into the binary
 // (data.Files); any other path is read from disk, so an explicit --flag still

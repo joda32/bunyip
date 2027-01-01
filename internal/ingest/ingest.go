@@ -26,15 +26,17 @@ const IngestNote = "Identities were supplied by an HTTP fingerprint ingest (weba
 	"not observed CPEs. Treat them as leads: verify the product is correct, and note that most web fingerprints " +
 	"carry no version, so version-dependent CVEs stay UNDETERMINED."
 
-// TechMap resolves a fingerprinter's technology name (case-insensitive) to a
-// CPE identity.
-type TechMap map[string]database.HTTPTechEntry
+// TechMap resolves a fingerprinter's technology name (case-insensitive) to one
+// or more CPE identities (some enterprise technologies span multiple NVD
+// vendor:product pairs).
+type TechMap map[string][]database.HTTPTechEntry
 
 // BuildTechMap indexes the http_tech rows by lower-case name.
 func BuildTechMap(rows []database.HTTPTechEntry) TechMap {
 	m := make(TechMap, len(rows))
 	for _, r := range rows {
-		m[strings.ToLower(r.Name)] = r
+		k := strings.ToLower(r.Name)
+		m[k] = append(m[k], r)
 	}
 	return m
 }
@@ -192,16 +194,20 @@ func Scan(targets []Target, tm TechMap) (*nmap.Scan, []string) {
 			tunnel = "ssl"
 		}
 		for _, tech := range t.Techs {
-			e, ok := tm[strings.ToLower(tech.Name)]
-			if !ok {
+			entries, ok := tm[strings.ToLower(tech.Name)]
+			if !ok || len(entries) == 0 {
 				if !seenUnmapped[tech.Name] {
 					seenUnmapped[tech.Name] = true
 					unmapped = append(unmapped, tech.Name)
 				}
 				continue
 			}
+			cpes := make([]string, 0, len(entries))
+			for _, e := range entries {
+				cpes = append(cpes, techCPE(e, tech.Version))
+			}
 			svc := &nmap.Service{Name: "http", Product: tech.Name, Version: tech.Version, Method: "probed",
-				Tunnel: tunnel, CPEs: []string{techCPE(e, tech.Version)}}
+				Tunnel: tunnel, CPEs: cpes}
 			scan.Hosts[idx].Ports = append(scan.Hosts[idx].Ports,
 				nmap.Port{Protocol: "tcp", PortID: port, State: "open", Service: svc})
 		}

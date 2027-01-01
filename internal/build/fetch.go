@@ -63,6 +63,7 @@ type Fetcher struct {
 	EPSSURL      string
 	MSFURL       string
 	EDBURL       string
+	NucleiURL    string
 	Allowed      map[string]bool
 	Client       *http.Client
 	UserAgent    string
@@ -527,10 +528,12 @@ func LocalEPSS(dir string) string {
 }
 
 const (
-	msfFile = "modules_metadata_base.json"
-	msfURL  = "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/" + msfFile
-	edbFile = "files_exploits.csv"
-	edbURL  = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/" + edbFile
+	msfFile    = "modules_metadata_base.json"
+	msfURL     = "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/" + msfFile
+	edbFile    = "files_exploits.csv"
+	edbURL     = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/" + edbFile
+	nucleiFile = "nuclei-cves.json"
+	nucleiURL  = "https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/cves.json"
 )
 
 // SyncMetasploit downloads Metasploit's module metadata (BSD-3-Clause) into
@@ -546,6 +549,12 @@ func (f *Fetcher) SyncExploitDB(cache string) (string, error) {
 	return f.syncFile(cache, edbFile, firstNonEmpty(f.EDBURL, edbURL), "Exploit-DB index")
 }
 
+// SyncNuclei downloads ProjectDiscovery's nuclei-templates CVE index (MIT) into
+// cache and returns its path. Only template references and metadata are stored.
+func (f *Fetcher) SyncNuclei(cache string) (string, error) {
+	return f.syncFile(cache, nucleiFile, firstNonEmpty(f.NucleiURL, nucleiURL), "Nuclei CVE template index")
+}
+
 func (f *Fetcher) syncFile(cache, name, url, what string) (string, error) {
 	if err := os.MkdirAll(cache, 0o755); err != nil {
 		return "", err
@@ -558,10 +567,11 @@ func (f *Fetcher) syncFile(cache, name, url, what string) (string, error) {
 	return dest, nil
 }
 
-// LocalMetasploit / LocalExploitDB return the source path in dir if present,
-// else "" (the source is optional on the offline path).
+// LocalMetasploit / LocalExploitDB / LocalNuclei return the source path in dir
+// if present, else "" (each source is optional on the offline path).
 func LocalMetasploit(dir string) string { return localIfExists(filepath.Join(dir, msfFile)) }
 func LocalExploitDB(dir string) string  { return localIfExists(filepath.Join(dir, edbFile)) }
+func LocalNuclei(dir string) string     { return localIfExists(filepath.Join(dir, nucleiFile)) }
 
 func localIfExists(p string) string {
 	if fileExists(p) {

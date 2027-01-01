@@ -489,14 +489,28 @@ func Import(ctx context.Context, path, target string, opts Options) (*Result, er
 	res := &Result{Manifest: m}
 	if current != nil {
 		res.Previous = target + ".previous"
-		if err := os.Rename(target, res.Previous); err != nil {
-			os.Remove(tmpPath)
-			return nil, err
+		_ = os.Remove(res.Previous)
+		// Hardlink target -> .previous before renaming tmpPath -> target so
+		// target is replaced in a single atomic rename with no ENOENT window
+		// for concurrent read-only SQLite readers. Fall back to a two-step
+		// rename on filesystems that do not support hard links.
+		if err := os.Link(target, res.Previous); err != nil {
+			if err := os.Rename(target, res.Previous); err != nil {
+				os.Remove(tmpPath)
+				return nil, err
+			}
+			if err := os.Rename(tmpPath, target); err != nil {
+				os.Rename(res.Previous, target) // put the old database back
+				os.Remove(tmpPath)
+				return nil, err
+			}
+			syncDir(dir)
+			return res, nil
 		}
 	}
 	if err := os.Rename(tmpPath, target); err != nil {
 		if res.Previous != "" {
-			os.Rename(res.Previous, target) // put the old database back
+			_ = os.Remove(res.Previous)
 		}
 		os.Remove(tmpPath)
 		return nil, err

@@ -112,6 +112,7 @@ type ExploitEvidence struct {
 	Reference     string
 	ReferenceType string
 	Verified      bool
+	MetadataJSON  string
 }
 
 // CVEs loads CVE records keyed by CVE ID.
@@ -178,12 +179,12 @@ func (s *Store) EPSS(ctx context.Context, ids []string) (map[string]EPSSEntry, e
 func (s *Store) Exploits(ctx context.Context, ids []string) (map[string][]ExploitEvidence, error) {
 	out := map[string][]ExploitEvidence{}
 	err := forChunks(ids, func(chunk []string) error {
-		q := `SELECT cve_id, source, reference, COALESCE(reference_type, ''), verified
+		q := `SELECT cve_id, source, reference, COALESCE(reference_type, ''), verified, COALESCE(metadata_json, '')
 		      FROM exploit_evidence WHERE cve_id IN (` + placeholders(len(chunk)) + `)
 		      ORDER BY cve_id, source, reference`
 		return s.each(ctx, q, chunk, func(rows *sql.Rows) error {
 			var e ExploitEvidence
-			if err := rows.Scan(&e.CVEID, &e.Source, &e.Reference, &e.ReferenceType, &e.Verified); err != nil {
+			if err := rows.Scan(&e.CVEID, &e.Source, &e.Reference, &e.ReferenceType, &e.Verified, &e.MetadataJSON); err != nil {
 				return err
 			}
 			out[e.CVEID] = append(out[e.CVEID], e)
@@ -600,7 +601,7 @@ type HTTPTechEntry struct {
 
 // HTTPTech loads the technology-name -> CPE map (table http_tech).
 func (s *Store) HTTPTech(ctx context.Context) ([]HTTPTechEntry, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT name, vendor, product, source FROM http_tech ORDER BY name`)
+	rows, err := s.db.QueryContext(ctx, `SELECT name, vendor, product, source FROM http_tech ORDER BY name, vendor, product`)
 	if err != nil {
 		return nil, wrapQueryErr(err)
 	}
@@ -614,4 +615,78 @@ func (s *Store) HTTPTech(ctx context.Context) ([]HTTPTechEntry, error) {
 		out = append(out, e)
 	}
 	return out, wrapQueryErr(rows.Err())
+}
+
+// HasConfigurations reports which of the given CVE IDs have at least one NVD
+// configuration row (indexed via idx_configurations_cve).
+func (s *Store) HasConfigurations(ctx context.Context, ids []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	err := forChunks(ids, func(chunk []string) error {
+		q := `SELECT DISTINCT cve_id FROM cve_configurations WHERE cve_id IN (` + placeholders(len(chunk)) + `)`
+		return s.each(ctx, q, chunk, func(rows *sql.Rows) error {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			out[id] = true
+			return nil
+		})
+	})
+	return out, err
+}
+
+// DistroAdvisoriesByCVE returns distribution advisory rows for the given CVE
+// IDs (indexed via idx_distro_adv_cve).
+func (s *Store) DistroAdvisoriesByCVE(ctx context.Context, ids []string) (map[string][]DistroAdvisory, error) {
+	out := map[string][]DistroAdvisory{}
+	err := forChunks(ids, func(chunk []string) error {
+		q := `SELECT advisory_id, cve_id, distro, release, channel, COALESCE(codename, ''), package,
+		             COALESCE(fixed_version, ''), affected_upstreams, COALESCE(urgency, ''), stream
+		      FROM distro_advisories WHERE cve_id IN (` + placeholders(len(chunk)) + `)
+		      ORDER BY cve_id, distro, release, package, channel`
+		return s.each(ctx, q, chunk, func(rows *sql.Rows) error {
+			var a DistroAdvisory
+			var ups string
+			if err := rows.Scan(&a.AdvisoryID, &a.CVEID, &a.Distro, &a.Release, &a.Channel, &a.Codename,
+				&a.Package, &a.FixedVersion, &ups, &a.Urgency, &a.Stream); err != nil {
+				return err
+			}
+			a.AffectedUpstreams = strings.Fields(ups)
+			out[a.CVEID] = append(out[a.CVEID], a)
+			return nil
+		})
+	})
+	return out, err
+}
+
+// AffectedProduct summarizes vulnerable cve_matches rows for one product.
+type AffectedProduct struct {
+	Part    string `json:"part"`
+	Vendor  string `json:"vendor"`
+	Product string `json:"product"`
+	Rules   int    `json:"rules"`
+}
+
+// AffectedProductsByCVE lists distinct vulnerable products referenced by the
+// given CVEs. Note: cve_matches is not indexed by cve_id in shipped databases,
+// so callers should opt in explicitly when querying large databases.
+func (s *Store) AffectedProductsByCVE(ctx context.Context, ids []string) (map[string][]AffectedProduct, error) {
+	out := map[string][]AffectedProduct{}
+	err := forChunks(ids, func(chunk []string) error {
+		q := `SELECT cve_id, criteria_part, criteria_vendor, criteria_product, COUNT(*)
+		      FROM cve_matches
+		      WHERE vulnerable = 1 AND cve_id IN (` + placeholders(len(chunk)) + `)
+		      GROUP BY cve_id, criteria_part, criteria_vendor, criteria_product
+		      ORDER BY cve_id, criteria_part, criteria_vendor, criteria_product`
+		return s.each(ctx, q, chunk, func(rows *sql.Rows) error {
+			var cveID string
+			var ap AffectedProduct
+			if err := rows.Scan(&cveID, &ap.Part, &ap.Vendor, &ap.Product, &ap.Rules); err != nil {
+				return err
+			}
+			out[cveID] = append(out[cveID], ap)
+			return nil
+		})
+	})
+	return out, err
 }

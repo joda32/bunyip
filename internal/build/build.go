@@ -145,8 +145,8 @@ func BuildNVDKEV(ctx context.Context, out string, feeds []Feed, kevPath string, 
 			return stats, err
 		}
 		stats.ExploitCounts = counts
-		log("  exploit intel: %d metasploit, %d exploit-db references (for known CVEs)",
-			counts[msfSource], counts[edbSource])
+		log("  exploit intel: %d metasploit, %d exploit-db, %d nuclei references (for known CVEs)",
+			counts[msfSource], counts[edbSource], counts[nucleiSource])
 	}
 
 	if len(opts.Distros) > 0 || len(opts.PackageMap) > 0 || len(opts.Releases) > 0 {
@@ -351,8 +351,8 @@ func insertExploits(ctx context.Context, db *sql.DB, rows []ExploitRow) (map[str
 		}
 		if _, err := tx.ExecContext(ctx,
 			"INSERT INTO exploit_evidence (cve_id, source, reference, reference_type, verified, metadata_json)"+
-				" VALUES (?, ?, ?, ?, 0, NULL)",
-			e.CVEID, e.Source, e.Reference, e.ReferenceType); err != nil {
+				" VALUES (?, ?, ?, ?, ?, ?)",
+			e.CVEID, e.Source, e.Reference, e.ReferenceType, b2i(e.Verified), nullStr(e.MetadataJSON)); err != nil {
 			tx.Rollback()
 			return nil, err
 		}
@@ -389,6 +389,7 @@ func writeMetadata(ctx context.Context, db *sql.DB, feeds []Feed, cat KEVCatalog
 		{"epss_scores", countStr(ctx, db, "SELECT COUNT(*) FROM epss")},
 		{"exploit_metasploit", fmt.Sprintf("%d", stats.ExploitCounts[msfSource])},
 		{"exploit_exploitdb", fmt.Sprintf("%d", stats.ExploitCounts[edbSource])},
+		{"exploit_nuclei", fmt.Sprintf("%d", stats.ExploitCounts[nucleiSource])},
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

@@ -77,6 +77,156 @@
       "product": "php",
       "version_group": 1,
       "confidence": "HIGH"
+    },
+    {
+      "evidence": "server",
+      "pattern": "^SAP NetWeaver Application Server(?: ([0-9]+\\.[0-9]+(?:\\.[0-9]+)?))?",
+      "vendor": "sap",
+      "product": "netweaver",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "server",
+      "pattern": "^SAP NetWeaver Application Server(?: ([0-9]+\\.[0-9]+(?:\\.[0-9]+)?))?",
+      "vendor": "sap",
+      "product": "netweaver_as_java",
+      "version_group": 1,
+      "confidence": "MEDIUM",
+      "note": "SAP NetWeaver HTTP banner; confirm AS Java vs ABAP stack."
+    },
+    {
+      "evidence": "server",
+      "pattern": "^WebLogic(?: Server)?(?: ([0-9]+\\.[0-9]+(?:\\.[0-9]+)*))?",
+      "vendor": "oracle",
+      "product": "weblogic_server",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "server",
+      "pattern": "^Oracle-HTTP-Server(?:/([0-9]+\\.[0-9]+(?:\\.[0-9]+)*))?",
+      "vendor": "oracle",
+      "product": "http_server",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "server",
+      "pattern": "^BigIP$",
+      "vendor": "f5",
+      "product": "big-ip_local_traffic_manager",
+      "version_group": 0,
+      "confidence": "MEDIUM",
+      "note": "F5 BIG-IP Server header; exact module and TMOS version not in banner."
+    },
+    {
+      "evidence": "header",
+      "header": "microsoftsharepointteamservices",
+      "pattern": "^([0-9]+\\.[0-9]+(?:\\.[0-9]+)*)",
+      "vendor": "microsoft",
+      "product": "sharepoint_server",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "header",
+      "header": "x-confluence-request-time",
+      "pattern": ".",
+      "vendor": "atlassian",
+      "product": "confluence_server",
+      "version_group": 0,
+      "confidence": "MEDIUM",
+      "note": "Atlassian Confluence header; version not disclosed."
+    },
+    {
+      "evidence": "header",
+      "header": "x-ausername",
+      "pattern": ".",
+      "vendor": "atlassian",
+      "product": "jira_server",
+      "version_group": 0,
+      "confidence": "MEDIUM",
+      "note": "Atlassian Jira response header; version not disclosed."
+    },
+    {
+      "evidence": "header",
+      "header": "x-gitlab-meta",
+      "pattern": ".",
+      "vendor": "gitlab",
+      "product": "gitlab",
+      "version_group": 0,
+      "confidence": "MEDIUM",
+      "note": "GitLab response header; version not disclosed."
+    },
+    {
+      "evidence": "header",
+      "header": "kbn-name",
+      "pattern": "^kibana$",
+      "vendor": "elastic",
+      "product": "kibana",
+      "version_group": 0,
+      "confidence": "MEDIUM"
+    },
+    {
+      "evidence": "header",
+      "header": "kbn-version",
+      "pattern": "^([0-9]+\\.[0-9]+(?:\\.[0-9]+)*)",
+      "vendor": "elastic",
+      "product": "kibana",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "header",
+      "header": "x-grafana-org-id",
+      "pattern": ".",
+      "vendor": "grafana",
+      "product": "grafana",
+      "version_group": 0,
+      "confidence": "MEDIUM"
+    },
+    {
+      "evidence": "server",
+      "pattern": "^WildFly(?:/([0-9]+\\.[0-9]+(?:\\.[0-9]+)*))?",
+      "vendor": "redhat",
+      "product": "wildfly",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "server",
+      "pattern": "^JBoss-EAP(?:/([0-9]+\\.[0-9]+(?:\\.[0-9]+)*))?",
+      "vendor": "redhat",
+      "product": "jboss_enterprise_application_platform",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "server",
+      "pattern": "^GlassFish Server Open Source Edition(?: ([0-9]+\\.[0-9]+(?:\\.[0-9]+)*))?",
+      "vendor": "oracle",
+      "product": "glassfish_server",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "header",
+      "header": "x-owa-version",
+      "pattern": "^([0-9]+\\.[0-9]+(?:\\.[0-9]+)*)",
+      "vendor": "microsoft",
+      "product": "exchange_server",
+      "version_group": 1,
+      "confidence": "HIGH"
+    },
+    {
+      "evidence": "server",
+      "pattern": "^xxxxxxxx-xxxxx$",
+      "vendor": "fortinet",
+      "product": "fortios",
+      "version_group": 0,
+      "confidence": "MEDIUM",
+      "note": "Characteristic FortiGate/FortiOS HTTPS Server header; confirm product."
     }
   ]
 }
