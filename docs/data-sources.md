@@ -1,5 +1,24 @@
 # Data sources
 
+> **Current status (v0.6.1 / schema v14, 2027-01-01):** Several datasets
+> evaluated below have since shipped in the pure-Go builder (`internal/build`,
+> replacing the retired Python `bunyip-update` prototype):
+> - **Alpine & SUSE** OSV.dev distribution exports are now **in use** (7 Linux
+>   distribution families total, with native `apk` and `rpm` comparators).
+> - **CVEListV5** (`CVEProject/cvelistV5`) is now **in use** as a strictly
+>   additive fallback for config-less NVD CVEs (`cvelistv5-adp` +
+>   `cvelistv5-cna` resolved against `product_index` and NVD's existing
+>   vocabulary), filling **22,422 CVEs / 75,482 rules** plus **14,826**
+>   WordPress plugin/theme and Drupal module advisories in `osv_packages`.
+> - **ProjectDiscovery Nuclei Templates** (index + YAML HTTP/network metadata),
+>   **nomi-sec/PoC-in-GitHub** (top non-fork PoCs per CVE by stars),
+>   **endoflife.date** (~293 CPE-mapped products), and **OSV.dev package
+>   ecosystems** (`npm`, `PyPI`, `Packagist`, `Go`, `Maven`; ~93k rows total
+>   with WordPress/Drupal) are all **in use**.
+>
+> The sections below preserve the original 2026-10-06/09 measurements and
+> curation rationale for reference.
+
 Measurements from 2026-10-06 against the full NVD dataset and the CVE List
 snapshot of the same day. Re-measure before making a source decision; these
 numbers change quickly.
@@ -128,10 +147,11 @@ Network visibility: RHEL-family OpenSSH banners carry no distribution
 (`OpenSSH_8.7`). Apache shows `(Red Hat Enterprise Linux)` / `(Rocky Linux)` /
 `(AlmaLinux)`. Package releases (`38.el9_4.1`) are never visible.
 
-Other OSV.dev exports in the same format: SUSE and Alpine (apk versions, which
-need their own comparator).
+Other OSV.dev exports in the same format — **Alpine** (using Bunyip's native
+`apk` comparator, `internal/version/apk.go`) and **SUSE** (SLES RPM) — were
+added in v0.6.0 and are now active in `bunyip update`.
 
-## CVE List V5 / CISA Vulnrichment (evaluated, deferred)
+## CVE List V5 / CISA Vulnrichment (historical 2026-10 evaluation; shipped in v0.5.0 / deepened in v0.6.0)
 
 Source: `github.com/CVEProject/cvelistV5` releases. There is a daily
 `*_all_CVEs_at_midnight.zip.zip` (620 MB) plus hourly delta zips; downloads

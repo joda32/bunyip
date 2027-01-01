@@ -14,12 +14,12 @@ in this repository):
 - NVD CVE JSON 2.0 feeds and CISA KEV catalogue — U.S. Government works,
   public domain.
 - OSV.dev distribution security advisories (Ubuntu, Debian, Red Hat, Rocky,
-  AlmaLinux) — under their respective upstream licenses.
+  AlmaLinux, Alpine, SUSE) — under their respective upstream licenses.
 - webappanalyzer web technology fingerprints
   (https://github.com/enthec/webappanalyzer) — GPL-3.0. The `http_tech`
-  technology->CPE map is derived from its `cpe` fields by
-  scripts/gen_http_tech.py and is fetched/generated at build time; it is not
-  distributed as part of this source tree.
+  technology->CPE map is derived from its `cpe` fields by `internal/build` at
+  build time (merged with Bunyip's curated `data/http_tech_curated.json`); it
+  is not distributed as part of this source tree.
 - Metasploit Framework module metadata
   (https://github.com/rapid7/metasploit-framework) — BSD-3-Clause; references
   and module metadata only, fetched at build time.
@@ -34,10 +34,7 @@ in this repository):
 - endoflife.date (https://endoflife.date) — product release-cycle EOL metadata,
   fetched at build time.
 - CVEProject/cvelistV5 (https://github.com/CVEProject/cvelistV5) — CVE List V5
-  fallback applicability data for NVD records lacking CPE configurations,
-  fetched at build time.
+  fallback applicability data for NVD records lacking CPE configurations, plus
+  WordPress/Drupal plugin/theme advisories, fetched at build time.
 - OSV.dev package ecosystem advisories (npm, PyPI, Packagist, Go, Maven) —
   under their respective upstream licenses, fetched at build time.
-
-Nmap's service-probe database, when used by `bunyip-update review-products`,
-is read from the local Nmap installation and is not redistributed here.

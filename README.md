@@ -1,92 +1,120 @@
 # Bunyip
 
-Bunyip is a lightweight vulnerability **correlation** engine for
-isolated and restricted networks. Given a software identity — a CPE, an Nmap
-service fingerprint, or a web technology detected by httpx — it looks up
-**candidate CVEs** in a local SQLite database, evaluates the affected version
-ranges, and annotates each result with CISA KEV status and public-exploit
-evidence. No Internet access is needed at query time, and it never touches a
+Bunyip is a lightweight, offline vulnerability **correlation** engine for
+isolated and restricted networks. Given a software identity — a CPE, a product
+name, an Nmap service fingerprint, web technologies from httpx/webanalyze,
+Nuclei findings, a package manifest / SBOM, or a Windows build/UBR — it looks up
+**candidate CVEs** in a local SQLite database, evaluates affected version
+ranges, and enriches each result with CISA KEV, EPSS, ranked exploit/template
+intelligence, attack-class triage, product EOL, and distribution backport
+verdicts. No Internet access is needed at query time, and it never touches a
 target.
 
 ```text
-  CPE 2.2/2.3 ─┐
-  Nmap -oX     ├─▶ normalise & resolve identity ─▶ candidate rules (SQLite)
-  httpx -td    ─┘                                        │
-                                                         ▼
-                              version-range evaluation (MATCH / UNKNOWN)
-                                                         │
-                    KEV + exploit + distro-backport + Windows-build enrichment
-                                                         │
-                                                         ▼
-                                             text  |  JSON  |  NSE output
+  CPE 2.2/2.3 / --product ──┐
+  Nmap -oX / NSE            │
+  httpx / webanalyze        ├─▶ normalise & resolve identity ─▶ candidate rules (SQLite)
+  Nuclei / packages / SBOM  │                                          │
+  Windows build / UBR     ──┘                                          ▼
+                                            version-range evaluation (MATCH / UNKNOWN)
+                                                                       │
+                  KEV + EPSS + exploits/templates + triage + EOL + distro + watchlist
+                                                                       │
+                                                                       ▼
+                                                        text  |  JSON  |  JSONL  |  NSE
 ```
 
-It ships as a **single static binary** with its curated data embedded. The same
-binary builds the database (`bunyip update`, on an Internet-connected machine)
-and answers queries (`bunyip query` / `nmap` / `ingest`, on the offline side).
+It ships as a **single static Go binary** (zero CGO, zero external runtime
+dependencies) with its curated first-party data embedded. The same binary builds
+the database (`bunyip update`, on an Internet-connected machine), pulls nightly
+signed builds (`bunyip pull`), and answers queries (`bunyip query` / `cve` /
+`resolve` / `nmap` / `ingest`, completely offline).
 
 - Matching semantics: [`docs/matching.md`](docs/matching.md)
-- Design rationale: [`DESIGN.md`](DESIGN.md)
 - Data-source coverage and decisions: [`docs/data-sources.md`](docs/data-sources.md)
 - Build → signed bundle → offline import: [`docs/deployment.md`](docs/deployment.md)
-- Wayfinder v2 integration & v0.4/v0.5 reference: [`docs/wayfinder-integration.md`](docs/wayfinder-integration.md)
+- Wayfinder v2 integration & v0.4–v0.6.1 reference: [`docs/wayfinder-integration.md`](docs/wayfinder-integration.md)
+- Original design specification: [`DESIGN.md`](DESIGN.md)
 
 ## What it is not
 
-- **Not a scanner.** It never connects to a target; it reads data someone else
-  collected (an Nmap XML file, httpx output, or a single CPE).
+- **Not a scanner.** It never connects to a target; it reads observations
+  collected by other tools (Nmap XML, httpx/webanalyze, Nuclei JSONL,
+  manifests/SBOMs, or direct CLI queries).
 - **Not proof of vulnerability.** A version/banner match is a *candidate*: the
   version only *appears* to fall in an affected range. Confirm before acting.
-- **Not a patch-state audit.** Distribution backports are evaluated for Ubuntu,
-  Debian, RHEL, Rocky Linux, AlmaLinux and CentOS, and only as far as the scan
-  reveals the installed package. Other distributions (SUSE, Alpine, …) can show
-  false positives.
-- **Never runs, downloads or ships exploit code.** It only records that exploit
-  *references* exist.
-- **Not complete.** NVD provides CPE applicability data for only part of recent
-  CVEs (see [coverage](#a-note-on-nvd-coverage)), so an empty result is not
-  evidence of "no vulnerability".
+- **Not a full patch-state audit from banners alone.** Distribution backports
+  are evaluated for Ubuntu, Debian, RHEL, Rocky Linux, AlmaLinux, CentOS,
+  Alpine and SUSE only as far as the observation reveals the installed package.
+  Unauthenticated Windows scans assess release exposure by build; exact patch
+  levels can be evaluated when an authenticated check supplies a 4-part UBR via
+  `bunyip query --windows-build`.
+- **Never runs, downloads or ships exploit code.** It only records exploit,
+  PoC, and detection-template *references and metadata*.
+- **Not omniscient.** Even with NVD + CVEListV5 fallback, some recent CVEs lack
+  structured version ranges (see [coverage](#a-note-on-nvd-coverage)), so an
+  empty result is not proof of "no vulnerability".
 
 ## Features
 
-- **Query engine (Go).** CPE 2.2/2.3 parsing and normalisation; per-product
-  version comparators (generic, OpenSSH, dpkg, RPM, PEP 440); range evaluation
-  (`MATCH` / `NO_MATCH` / `UNKNOWN`); awareness of NVD AND/OR configuration
-  structure; KEV, **EPSS** (exploitation-probability) and exploit/PoC
-  enrichment (NVD references plus **Metasploit** modules and **Exploit-DB**
-  entries); an SSVC-inspired, explainable **triage priority** (Act / Attend /
-  Track); results ordered KEV → exploit → EPSS → CVSS; text, JSON and debug
-  output.
-- **Nmap input.** `bunyip nmap scan.xml` assesses every open, fingerprinted
-  service in Nmap `-oX` output. `nse/bunyip.nse` shows the same results inline
-  during a scan (`nmap -sV --script bunyip`).
-- **Web-fingerprinter ingest.** `bunyip ingest` consumes httpx (`-td -json`) or
-  webanalyze output and assesses the web applications they detect, mapping
-  technology names to CPEs — so specialised web fingerprinting feeds the same
-  engine instead of being forced through Nmap.
-- **Identity resolution.** Curated aliases map the vendor/product names Nmap
-  reports to the names NVD uses (e.g. `mysql:mysql` → `oracle:mysql`). A curated
-  product-name map identifies services Nmap names but gives no CPE (ClamAV,
-  CouchDB, cPanel, …). A curated HTTP app map identifies web apps behind a
-  generic web server (WordPress, Drupal, Jenkins, …) from HTTP evidence.
-- **Distribution security advisories** (Ubuntu, Debian, RHEL, Rocky Linux,
-  AlmaLinux, Alpine, SUSE; CentOS via RHEL). Each candidate CVE for a
-  distro-packaged service is checked against the distribution's own fix data
-  (`FIXED` / `VULNERABLE` / `FIX_AVAILABLE` / `NO_FIX`), removing backport false
-  positives and adding CVEs NVD lacks data for.
-- **Windows build-level assessment.** `bunyip nmap` reads the build that
-  `rdp-ntlm-info` / `smb-os-discovery` report (e.g. `10.0.20348`), maps it to
-  the release's NVD identities, and lists the CVEs that apply *unless patched*,
-  KEV first, with end-of-support status.
-- **Self-contained builder.** `bunyip update` fetches all real sources and
-  builds the database locally; curated first-party data is embedded in the
-  binary, so no repository checkout is needed on the build machine.
-- **Signed transport bundles.** Package a built database, verify its signature,
-  schema and integrity, and install it atomically on the offline side.
-
-Not yet: SUSE/Alpine advisories, and the official CVE List as a second
-applicability source (evaluated and deferred — see
-[`docs/data-sources.md`](docs/data-sources.md)).
+- **Query engine (pure Go, schema v14).** CPE 2.2/2.3 parsing and
+  normalisation; product-name resolution (`--product`, `bunyip resolve`);
+  per-product version comparators (generic, OpenSSH, dpkg, RPM, Alpine APK,
+  PEP 440); range evaluation (`MATCH` / `NO_MATCH` / `UNKNOWN`); awareness of
+  NVD AND/OR configuration structure and host platform conditions; streaming
+  JSONL batch mode (`query --batch`) and fast offline CVE lookup (`bunyip cve`).
+- **Ranked exploit & triage intelligence.** Enriches CVEs with **CISA KEV**,
+  **FIRST EPSS**, and ranked, source-verified exploit metadata from
+  **ProjectDiscovery Nuclei templates** (including HTTP methods, paths, tags,
+  CWEs), **Metasploit** (including rank, `post_auth`, `default_credential`,
+  `stability`, `reliability`, `side_effects`), **Exploit-DB**, **nomi-sec
+  PoC-in-GitHub**, and NVD references. Deterministic `cve_triage` classifies
+  `attack_vector`, `auth_required`, `user_interaction`, `remote_unauth`,
+  `attack_class`, and `exploit_maturity`, alongside an SSVC-inspired,
+  explainable **triage priority** (`act` / `attend` / `track`).
+- **Version-unknown KEV & high-signal watchlist.** When a product is detected
+  without a numeric version (e.g. `SAP NetWeaver`, `SAP WebDispatcher`,
+  `F5 BIG-IP`), Bunyip keeps `match_count: 0` / `version_status: UNKNOWN` and
+  populates a bounded `result.watchlist[]` (CISA KEVs newest-first + remote
+  unauthenticated CVEs with verified Nuclei templates or Metasploit modules) so
+  operators get immediate, high-signal verification leads without false
+  positives.
+- **CVEListV5 fallback & package/CMS ecosystems.** Fills applicability rules
+  from `CVEProject/cvelistV5` strictly for NVD CVEs that lack CPE
+  configurations, without overwriting NVD data. Indexes **OSV.dev** package
+  ecosystems (`npm`, `pypi`, `packagist`, `go`, `maven`) plus CVEListV5 CMS
+  plugins/themes (`wordpress-plugin`, `wordpress-theme`, `drupal-module`) for
+  `query --ecosystem` and `ingest --from packages|sbom`.
+- **Product lifecycle (EOL).** Offline snapshot of **endoflife.date** (~290+
+  CPE-mapped products) attached automatically as `result.product_eol` with EOL
+  warnings.
+- **Nmap & NSE integration.** `bunyip nmap scan.xml` assesses every open,
+  fingerprinted service in Nmap `-oX` output. `nse/bunyip.nse` prints results
+  inline during a scan (`nmap -sV --script bunyip`).
+- **Multi-format ingest.** `bunyip ingest --from` supports `httpx` (`-td
+  -json`), `webanalyze`, `nuclei` (JSONL deduplication + offline enrichment),
+  `packages` (`package.json`, `package-lock.json`, `requirements.txt`,
+  `composer.lock`, `go.mod`, `pom.xml`, JSONL), and `sbom` (CycloneDX JSON).
+- **Curated identity resolution.** Embedded enterprise catalogs (`data/`)
+  provide 1-to-many technology → CPE mappings (SAP NetWeaver/WebDispatcher/J2EE,
+  Oracle WebLogic/EBS/OAM, F5 BIG-IP, Citrix NetScaler/ADC, Ivanti/Pulse,
+  SharePoint/Exchange/IIS, Adobe AEM/ColdFusion, Atlassian, etc.), Nmap→NVD
+  aliases, no-CPE product names, and HTTP application fingerprints.
+- **Distribution security advisories** (7 Linux families: Ubuntu, Debian, RHEL,
+  Rocky Linux, AlmaLinux, Alpine, SUSE; CentOS via RHEL). Evaluates candidate
+  CVEs against each distribution's fix data (`FIXED` / `VULNERABLE` /
+  `FIX_AVAILABLE` / `NO_FIX`), removing backport false positives and adding
+  distro-only findings.
+- **Windows build & UBR assessment.** `bunyip nmap` extracts unauthenticated
+  Windows builds from `rdp-ntlm-info` / `smb-os-discovery` and lists release
+  exposure with end-of-support status. When an exact 4-part UBR patch level is
+  known (e.g. `10.0.20348.2849`), `bunyip query --windows-build` evaluates NVD
+  update ranges directly (`patch_evaluated: true`).
+- **Self-contained builder & nightly signed bundles.** `bunyip pull` downloads
+  the daily GitHub Actions build with Ed25519 signature, SHA-256, schema,
+  SQLite `quick_check`, and anti-rollback verification, swapping atomically via
+  hardlink + single `rename(2)` so concurrent read-only readers see zero
+  downtime.
 
 ## Architecture
 
@@ -96,56 +124,62 @@ them in order; [`docs/matching.md`](docs/matching.md) documents each step.
 ```text
 cmd/bunyip/          CLI, command dispatch, end-to-end tests
 internal/cpe/        CPE 2.2/2.3 parsing, normalisation, attribute matching
-internal/identity/   candidate identities: aliases, product names, platform CPEs, distro detection
-internal/database/   SQLite access, schema checks, candidate lookup, verify/stats, fixture import
-internal/version/    comparator interface; generic, OpenSSH, dpkg, RPM, PEP 440 comparators; range eval
-internal/matcher/    rule evaluation, per-CVE aggregation, enrichment, ordering, platform conditions
-internal/distro/     distribution advisory verdicts (release inference, dpkg/rpm comparison)
-internal/windows/    Windows build-level assessment (build evidence → release CPEs)
+internal/identity/   candidate identities: aliases, product names, HTTP apps, distro detection
+internal/database/   SQLite access, schema v14 checks, candidate/package/triage/EOL queries, verify
+internal/version/    comparators: generic, OpenSSH, dpkg, RPM, Alpine APK, PEP 440; range eval
+internal/matcher/    rule evaluation, per-CVE aggregation, enrichment, watchlist, ordering, platforms
+internal/distro/     distribution advisory verdicts (7 Linux families, dpkg/rpm/apk comparison)
+internal/windows/    Windows build-level and exact UBR patch-level assessment
 internal/nmap/       Nmap XML parser and whole-scan assessment
-internal/ingest/     httpx / webanalyze adapters → scan model
-internal/output/     text and JSON rendering
-internal/build/      the builder: fetch, NVD transform, OSV distros, curated loaders, embed
-internal/bundle/     signed transport bundles (create, verify, atomic import)
+internal/ingest/     httpx, webanalyze, Nuclei JSONL, package manifests, and CycloneDX SBOM adapters
+internal/output/     text, JSON, and streaming JSONL rendering
+internal/build/      pure-Go database builder: fetch, NVD, CVEListV5, OSV, exploits, EOL, triage
+internal/bundle/     signed transport bundles (Ed25519 create, verify, atomic import)
+internal/release/    GitHub release downloader for `bunyip pull`
 data/                curated first-party JSON, embedded via data/embed.go
-schema/schema.sql    database schema (embedded in the binary)
+schema/schema.sql    database schema v14 (embedded in the binary)
 ```
 
 **How a single query is evaluated** (`internal/matcher`):
 
-1. **Normalise** the input to a canonical CPE 2.3 and derive its
-   part/vendor/product (`internal/cpe`).
-2. **Resolve identities** — the CPE itself plus any curated aliases, and, for a
-   scan, product-name and HTTP-app identities (`internal/identity`).
+1. **Normalise** the input to a canonical CPE 2.3 (or resolve `--product` via
+   `product_index` / `http_tech` / `aliases`) and derive its
+   part/vendor/product (`internal/cpe`, `internal/identity`).
+2. **Resolve identities** — the observed CPE plus any curated aliases, and, for
+   a scan, product-name and HTTP-app identities (`internal/identity`).
 3. **Look up candidate rules**: every `cve_match` whose part/vendor/product
-   matches, scoped by indexed columns so the read stays small
-   (`internal/database`).
+   matches, scoped by indexed columns and version key (`internal/database`).
 4. **Evaluate each rule's version range** with the comparator chosen for the
    product. The engine *never turns uncertainty into a match*: anything it can't
    decide is `UNKNOWN`, and `NO_MATCH` CVEs are dropped (`internal/version`).
 5. **Aggregate per CVE**, take the strongest status, and **enrich** with KEV,
-   exploit references, distribution verdicts and (for Windows hosts) platform
-   conditions (`internal/matcher`, `internal/distro`, `internal/windows`).
-6. **Order and render**: KEV first, then exploit evidence, then severity
-   (`internal/output`).
+   EPSS, ranked exploit/template evidence, `cve_triage`, `product_eol`,
+   distribution verdicts, and platform conditions (`internal/matcher`,
+   `internal/distro`, `internal/windows`).
+6. **Build watchlist (if version unknown)**: when no specific version was
+   supplied, populate a bounded `result.watchlist[]` of CISA KEVs and
+   remote-unauthenticated CVEs with verified Nuclei templates or Metasploit
+   modules without altering `match_count`.
+7. **Order and render**: KEV + exploit → KEV → exploit → EPSS → CVSS →
+   confidence (`internal/output`).
 
-**The database** is one SQLite file (~0.8 GB for a full build, ~385k CVEs). It
-is produced by `internal/build` from public sources and read-only at query
-time. The schema is embedded, so `db verify` can re-check every stored match
-criterion against its index columns.
+**The database** is one SQLite file (~1.1 GB uncompressed / ~180 MB compressed
+bundle for a full schema v14 build, ~437k CVEs). It is produced by
+`internal/build` from public sources and opened strictly read-only at query
+time.
 
 ## Install
 
 ### Release binary
 
 Download the archive for your platform, verify it, and run it. Each release
-archive contains the `bunyip` binary plus the licenses and this README, and a
-`SHA256SUMS` covers the archives.
+archive contains the `bunyip` binary plus the licenses and this README, and
+`SHA256SUMS` covers all archives.
 
 ```bash
 sha256sum -c SHA256SUMS                         # verify the download
-tar xzf bunyip_v0.3.0_linux_amd64.tar.gz
-./bunyip_v0.3.0_linux_amd64/bunyip version      # bunyip v0.3.0 (linux/amd64, go1.27.1)
+tar xzf bunyip_v0.6.1_linux_amd64.tar.gz
+./bunyip_v0.6.1_linux_amd64/bunyip version      # bunyip v0.6.1 (linux/amd64, go1.27.4)
 ```
 
 The binary is statically linked (no CGO, pure-Go SQLite) and self-contained.
@@ -159,7 +193,7 @@ make build          # -> bin/bunyip
 make test           # go test ./...   (no network access needed)
 
 # release archives into dist/ (override VERSION / PLATFORMS):
-make release VERSION=v0.6.0 PLATFORMS="linux/amd64 linux/arm64 darwin/arm64 windows/amd64"
+make release VERSION=v0.6.1 PLATFORMS="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
 ```
 
 `bunyip version` / `bunyip --version` prints the stamped version plus the
@@ -184,19 +218,19 @@ bunyip pull --db /opt/bunyip/bunyip.sqlite
 `pull` downloads the published bundle over HTTPS, checks its SHA-256, schema
 version and SQLite integrity, refuses to install a database older than the one
 already in place (override with `--allow-downgrade`), and replaces the database
-atomically — keeping the previous one as `<db>.previous`. If it is already
-current, it does nothing. Point it elsewhere (e.g. an internal mirror) with
-`--url URL`; the same URL form works for `bunyip bundle import <https URL>`.
+atomically via hardlink + single `rename(2)` — keeping the previous one as
+`<db>.previous` with zero downtime for concurrent read-only SQLite readers. If
+it is already current, it does nothing. Point it elsewhere (e.g. an internal
+mirror) with `--url URL`; the same URL form works for `bunyip bundle import <https URL>`.
 
-To also check **where** the bundle came from, pin the project's public key once
-(from this repository, [`keys/bunyip-db.pub`](keys/bunyip-db.pub), not from the
-release) and pass it: `pull` then refuses a bundle that is unsigned or signed by
-any other key. The daily build signs the bundle when the repository's
-`BUNYIP_SIGNING_KEY` secret is set.
+To also verify **provenance**, pin the project's public key once (from this
+repository, [`keys/bunyip-db.pub`](keys/bunyip-db.pub), not from the release)
+and pass it: `pull` then refuses any bundle that is unsigned or signed by
+another key.
 
 ```bash
 bunyip pull --pubkey /etc/bunyip/bunyip-db.pub
-bunyip info --format json         # provenance as JSON: schema, NVD/KEV/EPSS dates, data age
+bunyip info --format json         # provenance as JSON: schema, table counts, NVD/KEV/EPSS dates, age
 ```
 
 > The published database is rebuilt daily by [`.github/workflows/build-db.yml`](.github/workflows/build-db.yml)
@@ -215,26 +249,27 @@ make real-db                                    # same thing, caching sources in
 - **NVD CVE JSON 2.0 feeds** — every yearly feed plus the `modified` overlay,
   each verified against the sha256 in its `.meta` sidecar;
 - the **CISA KEV** catalogue;
-- **OSV.dev** distribution exports for Ubuntu, Debian, Red Hat, Rocky and
-  AlmaLinux, each verified against its published MD5;
-- the **webappanalyzer** technology corpus, from which the technology→CPE map
-  (`http_tech`) is derived at build time;
-- the **FIRST EPSS** daily snapshot (exploitation-probability scores). Skip it
-  with `--no-epss`, or point `--epss FILE` at a local snapshot;
-- exploit/PoC references from **Metasploit** module metadata, the
-  **Exploit-DB** index, **ProjectDiscovery Nuclei Templates** (`cves.json`), and
-  **nomi-sec/PoC-in-GitHub** (references and metadata only — never exploit
-  code). Skip them with `--no-exploits` / `--no-github-pocs`, or point
-  `--metasploit` / `--exploitdb` / `--nuclei` / `--github-pocs` at local copies;
-- **endoflife.date** product release-cycle EOL data (`--no-eol` to skip);
-- **CVEListV5** (`CVEProject/cvelistV5`) fallback applicability rules for CVEs
-  where NVD provides no CPE configurations (`--no-cvelistv5` to skip);
+- **OSV.dev** distribution exports for **Ubuntu, Debian, Red Hat, Rocky Linux,
+  AlmaLinux, Alpine, and SUSE**, each verified against its published MD5;
+- the **webappanalyzer** technology corpus, merged with Bunyip's embedded
+  curated enterprise catalog (`data/http_tech_curated.json`) into `http_tech`;
+- the **FIRST EPSS** daily snapshot (`--no-epss` or `--epss FILE`);
+- exploit/PoC/template metadata from **Metasploit** (`modules_metadata_base.json`),
+  **Exploit-DB** (`files_exploits.csv`), **ProjectDiscovery Nuclei Templates**
+  (index + YAML HTTP/network metadata), and **nomi-sec/PoC-in-GitHub** (top
+  non-fork PoC repositories per CVE by stars) — references and metadata only,
+  never exploit code (`--no-exploits`, `--no-github-pocs`, or local file flags);
+- **endoflife.date** product release-cycle EOL data (`--no-eol` / `--eol FILE`);
+- **CVEListV5** (`CVEProject/cvelistV5`) fallback applicability rules for NVD
+  CVEs lacking CPE configurations, plus WordPress plugin/theme and Drupal module
+  advisories (`--no-cvelistv5` / `--cvelistv5 FILE`);
 - **OSV.dev** package-ecosystem advisories (`npm`, `PyPI`, `Packagist`, `Go`,
   `Maven`; `--no-osv-packages` to skip).
 
-Curated first-party data (aliases, the distro package map and release
-lifecycle, Windows builds, product names, HTTP app fingerprints) is embedded in
-the binary, so nothing else is needed on the build machine.
+Curated first-party data (aliases, enterprise HTTP tech mappings, distro package
+maps and release lifecycles, Windows builds, product names, HTTP app
+fingerprints) is embedded in the binary, so nothing else is needed on the build
+machine.
 
 Useful flags:
 
@@ -248,24 +283,23 @@ bunyip build --webappanalyzer DIR # use a local webappanalyzer checkout instead 
 ```
 
 The build is atomic: it writes to a temporary file, runs integrity and
-completeness self-checks, and only then renames over the target — so an
-interrupted or failed build never corrupts an existing database. Downloads are
-cached per feed, so a throttled or interrupted `update` can simply be re-run and
-resumes where it left off.
+completeness self-checks, and only then renames over the target. Downloads are
+cached per feed, so an interrupted `update` resumes where it left off.
 
 > **Note on NVD throttling.** NVD rate-limits its feed host aggressively; a full
 > first build can take a long time (mostly download time). This is server-side
-> and not fixable client-side; an NVD API key does not help, because the feeds
+> and not fixable client-side; an NVD API key does not help because the feeds
 > are static files, not the rate-limited REST API. The fetcher aborts an attempt
-> only if a download *stalls* (no bytes for a while), never because it is merely
-> slow, and re-runs resume from cache.
+> only if a download *stalls*, never because it is merely slow, and re-runs
+> resume from cache.
 
 ### First-run auto-bootstrap
 
-If you run a query-facing command (`query`, `nmap`, `ingest`, `info`) and the
-**default** database does not exist yet, the binary runs `update` automatically
-to create it. Pointing `--db` at an explicit path that is missing is an error
-instead, so scripts fail loudly rather than silently downloading hundreds of MB.
+If you run a query-facing command (`query`, `cve`, `resolve`, `nmap`, `ingest`,
+`info`) and the **default** database does not exist yet, the binary runs
+`update` automatically to create it. Pointing `--db` at an explicit path that is
+missing is an error instead, so scripts fail loudly rather than silently
+downloading hundreds of MB.
 
 ### Deploy into an air-gapped network
 
@@ -275,10 +309,10 @@ integrity, refuses downgrades, and replaces the database atomically.
 
 ```bash
 make keygen         # once: bunyip-signing.key (keep secret) + bunyip-signing.pub (copy across)
-make bundle         # bunyip-YYYY-MM-DD.tar.gz (a ~0.8 GB database compresses to ~140 MB)
+make bundle         # bunyip-YYYY-MM-DD.tar.gz (a ~1.1 GB database compresses to ~180 MB)
 
 # on the offline side:
-bunyip --db /opt/bunyip/bunyip.sqlite bundle import bunyip-2026-10-10.tar.gz --pubkey bunyip-signing.pub
+bunyip --db /opt/bunyip/bunyip.sqlite bundle import bunyip-2027-01-01.tar.gz --pubkey bunyip-signing.pub
 ```
 
 See [`docs/deployment.md`](docs/deployment.md) for the full procedure.
@@ -286,17 +320,19 @@ See [`docs/deployment.md`](docs/deployment.md) for the full procedure.
 ### Check freshness
 
 ```bash
-bunyip info      # schema/data versions, NVD data age (warns after 7 days), KEV & EPSS versions,
-                 # exploit-source counts, and CPE-applicability coverage
+bunyip info               # schema/data versions, NVD data age (warns after 7 days), KEV/EPSS,
+                          # exploit-source counts, CVEListV5 fill counts, and CPE coverage
+bunyip info --format json # machine-readable provenance + table row counts
 ```
 
 ### A note on NVD coverage
 
 Since April 2026 NIST fully enriches only a minority of new CVEs (KEV, US
-federal-use and EO 14028 "critical software"). Many recent CVEs therefore have
-**no CPE applicability data and can never match a query**. `bunyip info` reports
-the exact share, and query output carries a warning. This is a property of the
-upstream data, surfaced honestly rather than hidden. See
+federal-use and EO 14028 "critical software"). Bunyip mitigates part of this
+gap using **CVEListV5** fallback rules (filling ~22k+ config-less CVEs without
+modifying NVD rules), but many recent CVEs still lack structured CPE/version
+data and cannot match a query. `bunyip info` reports the exact remaining share,
+and query output carries a warning. See
 [`docs/data-sources.md`](docs/data-sources.md) for measurements.
 
 ### Synthetic fixture (development only)
@@ -311,18 +347,39 @@ this data is loaded.
 
 ## Usage
 
-### Query a single CPE or product
+### Query a CPE, product, package, Windows UBR, or batch stream
 
 ```bash
+# CPE 2.3 or Nmap-style CPE 2.2
 bunyip query --cpe 'cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*'
-bunyip query --cpe 'cpe:/a:apache:http_server:2.4.49' --format json   # Nmap-style CPE 2.2
-bunyip query --product 'SAP NetWeaver' --version '7.50' --format json # resolve product name -> CPE(s)
-bunyip query --ecosystem npm --package lodash --version 4.17.20       # OSV package advisory lookup
-bunyip resolve 'F5 BIG-IP' --format json                              # inspect normalized CPE resolution
-bunyip cve CVE-2021-41773 --format json                               # offline CVE + KEV + EPSS + triage + exploits
-bunyip ingest --from nuclei --format json nuclei.jsonl                # enrich Nuclei CVE hits offline
-bunyip ingest --from packages --format json package.json              # assess dependencies / CycloneDX SBOM
-bunyip --debug query --cpe 'cpe:/a:openbsd:openssh:8.9p1'             # explain every rule, on stderr
+bunyip query --cpe 'cpe:/a:apache:http_server:2.4.49' --format json
+
+# Product name resolution (uses product_index, http_tech, aliases)
+bunyip query --product 'SAP NetWeaver' --version '7.50' --format json
+bunyip query --product 'SAP NetWeaver' --format json                  # versionless -> populates result.watchlist[]
+bunyip resolve 'F5 BIG-IP' --format json                              # inspect candidate CPEs
+
+# Package ecosystems & CMS plugins/themes
+bunyip query --ecosystem npm --package lodash --version 4.17.20 --format json
+bunyip query --ecosystem wordpress-plugin --package elementor --version 3.18.0 --format json
+
+# Authenticated Windows UBR patch-level query (exact 4-part UBR or 3-part build)
+bunyip query --windows-build 10.0.20348.2849 --windows-kind server --format json
+
+# Direct offline CVE lookup (<5ms)
+bunyip cve CVE-2025-31324 CVE-2021-41773 --format json
+bunyip cve CVE-2021-41773 --with-products --format json
+
+# Streaming JSONL batch queries (keeps SQLite and matchers warm)
+printf '%s\n' \
+  '{"id":"1","product":"SAP NetWeaver","version":"7.50"}' \
+  '{"id":"2","ecosystem":"npm","package":"lodash","version":"4.17.20"}' \
+  '{"id":"3","windows_build":"10.0.20348.2849","windows_kind":"server"}' \
+  '{"id":"4","cve":"CVE-2025-31324"}' \
+  | bunyip query --batch
+
+# Rule-by-rule trace on stderr
+bunyip --debug query --cpe 'cpe:/a:openbsd:openssh:8.9p1'
 ```
 
 ```text
@@ -335,7 +392,7 @@ Candidate vulnerabilities: 88 version match, 0 undetermined
 
 CVE-2021-41773   CRITICAL  CVSS 9.8 (v3)
   Priority:       ACT - Listed in CISA KEV (confirmed exploited in the wild); known ransomware use.
-  Public exploit: YES (exploit-db, metasploit, nvd-reference; unverified)
+  Public exploit: YES (nuclei, metasploit, exploit-db, nvd-reference)
   CISA KEV:       YES (added 2021-11-03; known ransomware use)
   EPSS:           94.3% probability of exploitation (99th percentile)
   Version status: MATCH
@@ -348,9 +405,9 @@ CVE-2021-41773   CRITICAL  CVSS 9.8 (v3)
 
 The JSON form (`--format json`) is a stable document — `output_version` only
 changes on a breaking layout change — carrying every field below plus CVSS
-vectors, CWEs, exploit evidence and matched rules. With `--debug` a rule-by-rule
-trace goes to stderr and the JSON gains a `rule_evaluations` array; stdout stays
-valid JSON.
+vectors, CWEs, ranked exploit evidence with metadata, triage attributes, EOL
+lifecycle, and matched rules. With `--debug` a rule-by-rule trace goes to stderr
+and the JSON gains a `rule_evaluations` array; stdout stays valid JSON.
 
 **Result fields that matter:**
 
@@ -358,28 +415,40 @@ valid JSON.
   (could not decide: no version, unparseable version, or criteria more specific
   than the input). `UNKNOWN` is never promoted to a match; `NO_MATCH` CVEs are
   not returned.
+- `watchlist` / `watchlist_count` — populated **only** when no specific version
+  was supplied (`version_status == UNKNOWN`). Lists bounded, high-signal
+  investigation leads (CISA KEVs newest-first up to 25, then `remote_unauth`
+  CVEs with verified Nuclei templates or Metasploit modules up to 15 total),
+  never counted as `match_count`.
 - `applicability: CONDITIONAL` — NVD says the CVE applies only with another
   condition (typically a specific OS) that was not evaluated.
 - `identity_confidence` / `match_confidence` — `EXACT` (concrete version),
-  `HIGH` (via a curated alias), `LOW` (product only, no version).
+  `HIGH` / `MEDIUM` (via curated alias, product name, or CVEListV5 fallback),
+  `LOW` (product only, no version).
 - `epss_score` / `epss_percentile` — FIRST EPSS probability of exploitation in
-  the next 30 days and its percentile rank (both 0–1); `null` when the CVE has no
-  EPSS score. Used first after KEV/exploit to rank results.
+  the next 30 days and its percentile rank (both 0–1); `null` when absent. Used
+  first after KEV/exploit to rank results.
+- `attack_vector`, `auth_required`, `user_interaction`, `remote_unauth`,
+  `attack_class`, `exploit_maturity` — deterministic exposure and attack-class
+  triage computed from CVSS vectors, CWEs, KEV, and exploit metadata.
+- `product_eol` — release-cycle lifecycle from `endoflife.date` (`cycle`,
+  `eol`, `is_eol`, `is_lts`, `latest`) when the queried version matches a
+  tracked cycle.
 - `priority` / `priority_reason` — an SSVC-inspired triage bucket with its
   rationale: **act** (in CISA KEV), **attend** (a public exploit exists, or EPSS
   ≥ 50%), or **track** (no exploitation signal, undetermined, or already fixed in
-  the installed package). It is derived only from exploitation evidence and
-  likelihood — never asset exposure or mission impact, which the operator must
-  add — and every value is explainable rather than an opaque score.
+  the installed package).
 - `match_reason` — a human-readable explanation, always present.
 
-For a distribution-packaged service, pass the distro and the installed package
-version to get a backport-aware verdict:
+For a distribution-packaged service, pass the distro (`ubuntu`, `debian`,
+`redhat`, `rocky`, `almalinux`, `centos`, `alpine`, `suse`) and installed
+package version to get a backport-aware verdict:
 
 ```bash
 bunyip query --cpe cpe:/a:openbsd:openssh:9.6p1 --distro ubuntu --package-version 1:9.6p1-3ubuntu13.18
 bunyip query --cpe cpe:/a:openbsd:openssh:9.2p1 --distro debian --package-version 1:9.2p1-2+deb12u3
 bunyip query --cpe cpe:/a:openbsd:openssh:8.7p1 --distro redhat --package-version 0:8.7p1-34.el9_3
+bunyip query --cpe cpe:/a:apache:http_server:2.4.55 --distro alpine --package-version 2.4.55-r0
 ```
 
 ### Assess an Nmap scan
@@ -415,8 +484,11 @@ Candidate vulnerabilities: 8 version matches (2 in CISA KEV, 4 with public explo
 
 Each open port is `ASSESSED`, `OS_COMPONENT` (a Windows built-in, covered by the
 build assessment), `UNIDENTIFIED` (fingerprinted but no CPE and not in the
-curated map), or `NOT_PROBED` (guessed from the port number). OS and hardware
-CPEs are listed but never queried as if they were the service.
+curated map), or `NOT_PROBED` (guessed from the port number). Services assessed
+without a numeric version surface high-signal KEV/template leads under
+`Watchlist (version unknown; verify applicability)` (and `summary.watchlist_leads`
+/ `summary.watchlist_kev` in JSON). OS and hardware CPEs are listed but never
+queried as if they were the service.
 
 Windows hosts are assessed at build level when the scan includes NTLM/SMB OS
 evidence:
@@ -432,7 +504,8 @@ evidence:
 ```
 
 The patch level is invisible to an unauthenticated scan, so these are the
-release's CVEs that apply *unless patched*, not findings.
+release's CVEs that apply *unless patched*, not findings. (When an authenticated
+check obtains the exact 4-part UBR, use `bunyip query --windows-build`.)
 
 #### Distribution-packaged hosts
 
@@ -449,9 +522,9 @@ distribution's own advisory data. Example from a real Ubuntu 24.04 host
 
 Upstream matching alone reported 22 CVEs; Ubuntu's data shows 16 of them fixed
 in the installed package. Debian works the same way (a revision like `2+deb12u3`
-pins the release). Red Hat-family hosts have no visible package release, so
-verdicts are by upstream version (`FIXED` / `FIX_AVAILABLE` / `VULNERABLE`), with
-AppStream module streams judged per stream.
+pins the release). Red Hat-family and SUSE hosts evaluate RPM versions (with
+RHEL AppStream module streams judged per stream), and Alpine hosts use native
+APK version ordering.
 
 #### Inline in Nmap (NSE)
 
@@ -475,53 +548,48 @@ answer. Target-controlled banner text never reaches a command line. Script args:
 `bunyip.bin`, `bunyip.db`, `bunyip.max` (CVEs per port, default 10),
 `bunyip.mincvss`, `bunyip.showall`. Unix-like systems only.
 
-### Ingest web fingerprints (httpx / webanalyze)
+### Ingest web fingerprints, Nuclei findings, packages, and SBOMs
 
-Web applications sit behind a web server, so a port-and-banner scan usually sees
-only the server. A web fingerprinter identifies the apps; `bunyip ingest` maps
-each detected technology to a CPE (via the curated `http_tech` map) and assesses
-it like any other identity.
-
-**httpx** — run with tech detection and JSON output, then ingest:
+**httpx / webanalyze** — map detected web technologies to one or more CPEs via
+`http_tech` (curated enterprise catalog + webappanalyzer) and assess them
+through the scan pipeline:
 
 ```bash
-httpx -l hosts.txt -td -json -o httpx.jsonl     # -td = tech detect, -json = one object per line
+httpx -l hosts.txt -td -json -o httpx.jsonl
 bunyip ingest --from httpx httpx.jsonl
-# or stream it straight through:
 httpx -l hosts.txt -td -json | bunyip ingest --from httpx -
-```
 
-Each httpx line looks like
-`{"input":"blog.test","host":"192.0.2.80","port":"443","scheme":"https","tech":["WordPress","PHP:8.2.7"]}`
-(a `Name:version` entry carries a version). The report:
-
-```text
-192.0.2.80 (blog.test)
-  443/tcp http PHP 8.2.7
-    Identity: cpe:2.3:a:php:php:8.2.7:*:*:*:*:*:*:* [EXACT]
-    CVE-0000-0940   HIGH   CVSS 7.5   MATCH
-  443/tcp http WordPress
-    Identity: cpe:2.3:a:wordpress:wordpress:*:*:*:*:*:*:*:* [LOW]
-    ...
-Note: Identities were supplied by an HTTP fingerprint ingest; verify before acting.
-      1 technology had no CPE mapping and was skipped.
-```
-
-Versionless technologies resolve to a product-only (`LOW`) identity and are
-listed; technologies with no CPE mapping are skipped and counted. `--format json`
-gives the structured report.
-
-**webanalyze** — ingest its JSON output the same way:
-
-```bash
 webanalyze -hosts hosts.txt -output json > webanalyze.json
 bunyip ingest --from webanalyze webanalyze.json
+```
+
+Versionless technologies resolve to a product-only (`LOW`) identity and populate
+`result.watchlist[]` with high-signal KEVs and remote-unauthenticated
+templates/exploits; technologies with no CPE mapping are skipped and counted.
+
+**Nuclei JSONL** — deduplicate CVE hits per `(host, cve, template_id)` and
+enrich offline with KEV, EPSS, ranked exploit evidence, `cve_triage`, and
+`priority`:
+
+```bash
+nuclei -l targets.txt -jsonl -o nuclei.jsonl
+bunyip ingest --from nuclei --format json nuclei.jsonl
+```
+
+**Packages & CycloneDX SBOMs** — assess application dependencies against
+`osv_packages`:
+
+```bash
+bunyip ingest --from packages --format json package.json
+bunyip ingest --from packages --format json requirements.txt
+bunyip ingest --from packages --format json go.mod
+bunyip ingest --from sbom --format json cyclonedx-bom.json
 ```
 
 ### Utility commands
 
 ```bash
-bunyip info      # versions, NVD data age, KEV version, coverage; warns if stale or synthetic
+bunyip info      # versions, NVD data age, KEV/EPSS, coverage; warns if stale or synthetic
 bunyip db verify # SQLite integrity, foreign keys, every criterion re-parsed vs its index columns
 bunyip db stats  # row counts and file size
 bunyip bundle keygen|create|verify|import   # signed transport bundles (docs/deployment.md)
@@ -534,32 +602,33 @@ failed verify); `2` usage error (unknown command/flag, unsupported `--format`).
 
 ## Current limitations
 
-- **Coverage.** NVD is the only applicability source and covers only part of
-  recent CVEs (see above). An empty result is not evidence of "no vulnerability".
-- **Version comparison.** OpenSSH, dpkg, RPM and PEP 440 have dedicated
-  comparators; other schemes use a conservative generic comparator and give
-  `UNKNOWN` rather than guessing.
+- **Coverage.** NVD + CVEListV5 fallback still leave some recent CVEs without
+  structured version applicability data (reported honestly by `bunyip info`). An
+  empty result is not proof of "no vulnerability".
+- **Version comparison.** OpenSSH, dpkg, RPM, Alpine APK, and PEP 440 have
+  dedicated comparators; other schemes use a conservative generic comparator and
+  give `UNKNOWN` rather than guessing.
 - **NVD configurations.** AND/negated configurations are flagged, not evaluated
   (one CPE can't satisfy several conditions). The exception is "running on"
-  platform conditions on Windows hosts whose build was assessed; Linux hosts'
-  platform conditions are not evaluated yet.
-- **Distro scope.** Backport-aware verdicts cover Ubuntu, Debian, RHEL, Rocky,
-  AlmaLinux and CentOS only, and only as far as the scan reveals the installed
-  package. Only OpenSSH on Debian/Ubuntu exposes its package revision in the
-  banner; other services show just "(Ubuntu)"/"(Debian)", so their verdicts are
+  platform conditions on hosts with a known Windows build or Linux distribution.
+- **Distro scope.** Backport-aware verdicts cover Ubuntu, Debian, RHEL, Rocky
+  Linux, AlmaLinux, CentOS, Alpine, and SUSE only as far as the scan reveals the
+  installed package. Only OpenSSH on Debian/Ubuntu exposes its package revision
+  in the banner; other services show only the distro name, so their verdicts are
   about the release. End-of-life releases (e.g. Debian 11) no longer publish
   advisory data and are flagged.
-- **Windows.** Assessed per build, not per patch level — the result is the
-  release's exposure ("applies unless patched"), not a finding. Needs `-sC` and
-  works in `bunyip nmap` only, not the NSE adapter. Windows services themselves
-  (SMB, RDP, LDAP) are reported as OS components, not assessed individually.
+- **Windows.** Unauthenticated `bunyip nmap` assesses per build, not per patch
+  level ("applies unless patched"), requires `-sC`, and does not run in the NSE
+  adapter. Exact patch levels require an authenticated UBR passed to
+  `bunyip query --windows-build`. Windows built-ins (SMB, RDP, LDAP) are
+  reported as `OS_COMPONENT`.
 - **OS-attributed components.** Vulnerabilities NVD files against an OS CPE are
   invisible to a product CPE (e.g. recent IIS CVEs are listed against Windows,
   so `cpe:/a:microsoft:internet_information_services:10.0` finds none).
-- **Exploit evidence** comes from NVD `Exploit`-tagged references, Metasploit
-  modules and Exploit-DB entries — all unverified *references* (that an exploit
-  exists), never a check that a target is exploitable. EPSS is a modelled
-  probability, not an observation.
+- **Exploit evidence** comes from Nuclei templates, Metasploit modules,
+  Exploit-DB, curated GitHub PoCs, and NVD references — `verified: true` denotes
+  a source-verified PoC/template, never proof that a scanned target is
+  exploitable. EPSS is a modelled probability, not an observation.
 - **Large rule sets** are slower: a `linux_kernel` query reads tens of thousands
   of rules (~0.7 s) versus a few ms for typical services.
 - **Upstream data quirks.** A handful of NVD criteria are malformed (e.g.
@@ -577,26 +646,26 @@ this source tree. With gratitude to the maintainers of these datasets:
 | [**NVD** CVE JSON 2.0 feeds](https://nvd.nist.gov/vuln/data-feeds) (NIST) | CVEs, CPE applicability, CVSS, CWE, exploit references | U.S. Government work — public domain |
 | [**CISA KEV** catalogue](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) | Known-exploited / ransomware flags | U.S. Government work — public domain |
 | [**FIRST EPSS**](https://www.first.org/epss/) | Exploitation-probability scores for prioritisation | Free public use, attribution requested |
-| [**Metasploit Framework**](https://github.com/rapid7/metasploit-framework) | Exploit-module references per CVE | BSD-3-Clause; module metadata only, no code |
+| [**Metasploit Framework**](https://github.com/rapid7/metasploit-framework) | Exploit-module references & RoE metadata per CVE | BSD-3-Clause; module metadata only, no code |
 | [**Exploit-DB**](https://gitlab.com/exploit-database/exploitdb) | Public exploit/PoC references and metadata per CVE | GPL-2.0; the index is read at build time and **not** shipped |
-| [**Nuclei Templates**](https://github.com/projectdiscovery/nuclei-templates) | CVE detection template references and metadata (`cves.json`) | MIT; fetched at build time, metadata only |
+| [**Nuclei Templates**](https://github.com/projectdiscovery/nuclei-templates) | CVE detection template references & YAML HTTP/network metadata | MIT; fetched at build time, metadata only |
 | [**PoC-in-GitHub**](https://github.com/nomi-sec/PoC-in-GitHub) | Curated GitHub PoC repository references and star counts | Fetched at build time, references/metadata only |
 | [**endoflife.date**](https://endoflife.date) | Product release-cycle EOL dates (290+ CPE-mapped products) | MIT / CC-BY-SA; fetched at build time |
-| [**CVEListV5**](https://github.com/CVEProject/cvelistV5) | Fallback applicability for NVD CVEs lacking CPE configurations | CVE Terms of Use; fetched at build time |
-| [**OSV.dev**](https://osv.dev) distribution exports (Ubuntu, Debian, Red Hat, Rocky, AlmaLinux) | Distribution backport / fix verdicts | Each advisory under its upstream distribution's license |
-| [**webappanalyzer**](https://github.com/enthec/webappanalyzer) | Web technology → CPE map (`http_tech`), for `bunyip ingest` | **GPL-3.0** — the derived map is generated at build time and is **not** shipped in this repo (gitignored) |
-| [**Nmap**](https://nmap.org) service-probe database | `review-products` candidate proposals (curation only) | Read from the local Nmap install; not redistributed |
+| [**CVEListV5**](https://github.com/CVEProject/cvelistV5) | Fallback applicability for config-less NVD CVEs + WordPress/Drupal plugin/theme advisories | CVE Terms of Use; fetched at build time |
+| [**OSV.dev**](https://osv.dev) distribution exports (Ubuntu, Debian, Red Hat, Rocky, AlmaLinux, Alpine, SUSE) | Distribution backport / fix verdicts | Each advisory under its upstream distribution's license |
+| [**OSV.dev**](https://osv.dev) package ecosystems (`npm`, `PyPI`, `Packagist`, `Go`, `Maven`) | Package & SBOM vulnerability ranges (`osv_packages`) | Each advisory under its upstream ecosystem's license |
+| [**webappanalyzer**](https://github.com/enthec/webappanalyzer) | Web technology → CPE map (`http_tech`), merged with curated catalog | **GPL-3.0** — derived at build time and **not** shipped in this repo (gitignored) |
 
 These tools pair naturally with Bunyip and are acknowledged with thanks:
 [Nmap](https://nmap.org) (service/version detection and the NSE adapter),
-[httpx](https://github.com/projectdiscovery/httpx) and
-[webanalyze](https://github.com/rverton/webanalyze) (web fingerprinting feeding
-`bunyip ingest`).
+[httpx](https://github.com/projectdiscovery/httpx),
+[Nuclei](https://github.com/projectdiscovery/nuclei), and
+[webanalyze](https://github.com/rverton/webanalyze).
 
-The curated first-party data in `data/` (aliases, the distro package map and
-release lifecycle, Windows builds, product names, HTTP app fingerprints) is part
-of this project and embedded in the binary. See [NOTICE](NOTICE) for the
-authoritative attribution.
+The curated first-party data in `data/` (aliases, enterprise HTTP tech mappings,
+distro package map and release lifecycle, Windows builds, product names, HTTP
+app fingerprints) is part of this project and embedded in the binary. See
+[NOTICE](NOTICE) for the authoritative attribution.
 
 ## License
 
@@ -611,6 +680,6 @@ inclusion is dual-licensed as above, without additional terms.
 Vulnerability and fingerprint **data** is fetched under its own license and is
 not part of this source tree — see [NOTICE](NOTICE) and
 [Acknowledgements](#acknowledgements--third-party-data-sources). In particular,
-the web technology → CPE map is derived from the GPL-3.0
-[webappanalyzer](https://github.com/enthec/webappanalyzer) corpus and is
-generated at build time, never committed.
+the web technology → CPE map derived from the GPL-3.0
+[webappanalyzer](https://github.com/enthec/webappanalyzer) corpus is generated
+at build time, never committed.

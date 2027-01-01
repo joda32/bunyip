@@ -62,14 +62,17 @@ For Nmap services, `bunyip nmap` also:
 Nmap's version detection is banner-based, and web applications rarely put a
 version in a banner, so the web tier is better served by specialised
 fingerprinters. `bunyip ingest --from httpx|webanalyze` reads their output and
-maps each detected technology name to a CPE through the `http_tech` table
-(`data/http_tech.json`, ~450 mappings derived from the webappanalyzer
-corpus), then assesses it through the same pipeline as a scan. Because the
-corpus has occasional mis-mappings and most web fingerprints carry no version,
-ingested identities are leads: a versionless detection is LOW (the product's
-CVE exposure, version-dependent results UNDETERMINED), and the report carries
-a "verify the product" note. This keeps Nmap for what it is good at (network
-services, OS, non-HTTP daemons) and lets a web tool own the web tier.
+maps each detected technology name to one or more CPEs through the `http_tech`
+table (merging Bunyip's embedded enterprise catalog `data/http_tech_curated.json`
+— covering SAP NetWeaver/WebDispatcher/J2EE, Oracle WebLogic/EBS, F5 BIG-IP,
+Citrix NetScaler/ADC, Ivanti/Pulse, SharePoint/Exchange, Adobe AEM/ColdFusion,
+Atlassian, etc. — with the webappanalyzer corpus at build time), then assesses
+them through the same pipeline as a scan. Because most web fingerprints carry no
+version, ingested identities are leads: a versionless detection is LOW
+(`version_status: UNKNOWN`) and populates `result.watchlist[]` with bounded KEV
+and remote-unauthenticated Nuclei/Metasploit verification leads, while the
+report carries a "verify the product" note. This keeps Nmap for what it is good
+at (network services, OS, non-HTTP daemons) and lets a web tool own the web tier.
 
 ### HTTP application fingerprints
 
@@ -102,8 +105,7 @@ Nmap fingerprints many services without an application CPE. Automatic
 matching of their names against NVD mostly finds the wrong software
 (`Amazon S3 httpd` → a WordPress plugin, `Catwalk` → a theme vendor), so the
 map (`data/product_names.json`, table `product_names`) is curated entry by
-entry. `bunyip-update review-products` proposes candidates from Nmap's probe
-database. A name is matched exactly, or by an anchored regular expression for
+entry. A name is matched exactly, or by an anchored regular expression for
 Nmap's per-protocol variants (`hMailServer smtpd|pop3d|imapd`). The map is
 consulted only when Nmap reported no application CPE.
 
@@ -195,7 +197,9 @@ Comparators are chosen per product by `version.For` (`internal/version/registry.
 OpenSSH for `openbsd:openssh`, PEP 440 for a verified set of Python packages
 (Django, Flask/Werkzeug/Jinja, CPython, requests, urllib3, cryptography,
 paramiko, aiohttp, numpy, …), and the conservative Generic comparator for
-everything else. A comparator returns an error — surfaced as UNKNOWN, never a
+everything else. Distribution backport checks use dedicated `dpkg` (Ubuntu /
+Debian), `rpm` (RHEL / Rocky / AlmaLinux / SUSE), and `apk` (Alpine)
+comparators. A comparator returns an error — surfaced as UNKNOWN, never a
 match — when it cannot order two versions, so distro-revisioned versions
 (`2.2.1-1ubuntu0.1`) fall to the distribution-advisory path rather than being
 guessed.
@@ -315,10 +319,29 @@ Version applicability is reported separately as `version_status`.
 2. CISA KEV **and** public exploit
 3. KEV
 4. public exploit
-5. CVSS (v3 preferred, else v4), higher first
-6. unconditional before conditional
-7. identity confidence, higher first
-8. CVE ID
+5. FIRST EPSS exploitation probability, higher first (missing scores last)
+6. CVSS (v3 preferred, else v4), higher first
+7. unconditional before conditional
+8. identity confidence, higher first
+9. CVE ID
+
+### 8a. Version-unknown watchlist (`result.watchlist`)
+
+When a query supplies no specific version (`version` is `*`, `-`, or empty),
+every version-dependent CVE remains `UNKNOWN` and `match_count` stays `0`. To
+give operators actionable leads without false positives, `Result.Watchlist`
+surfaces a bounded subset of `UNKNOWN` CVEs (skipping `distro_fixed` and
+`PLATFORM_EXCLUDED`):
+
+1. **Tier 1 (CISA KEV):** up to 25 KEV CVEs, sorted newest `kev_date_added`
+   first → `remote_unauth` → EPSS → CVSS → CVE ID.
+2. **Tier 2 (Remote-unauth verified templates/modules):** if Tier 1 has fewer
+   than 15 items, appends `remote_unauth` CVEs whose `exploit_maturity` is
+   `template` (Nuclei) or `weaponized` (Metasploit exploit module), templates
+   first, up to 15 total entries.
+
+Each item carries `version_status: "UNKNOWN"` and an explicit
+`watchlist_reason`. Versioned queries omit `watchlist` completely.
 
 ## 9. Distribution advisories (`internal/distro`)
 
@@ -326,8 +349,8 @@ Upstream version matching cannot see fixes a distribution has backported into
 its own packages. When a service shows distribution packaging (e.g. Nmap's
 `OpenSSH 9.6p1 Ubuntu 3ubuntu13.18`, `Apache httpd 2.4.52 (Ubuntu)`), each
 candidate CVE is also evaluated against that distribution's security
-advisories: Ubuntu, Debian, Red Hat Enterprise Linux, Rocky Linux and
-AlmaLinux, from the OSV.dev exports of their security data. CentOS is
+advisories: **Ubuntu, Debian, Red Hat Enterprise Linux, Rocky Linux, AlmaLinux,
+Alpine, and SUSE**, from the OSV.dev exports of their security data. CentOS is
 evaluated with Red Hat's advisories, and the verdict says so.
 
 **Package.** The candidate CPEs map to distribution source packages through
@@ -409,9 +432,10 @@ installed revision containing `esm` uses Pro rows; otherwise standard rows,
 falling back to Pro when the release has only those. FIPS, Realtime and
 vendor-kernel streams are not loaded.
 
-Version comparison uses dpkg ordering for Debian/Ubuntu (`version.Dpkg`) and
-rpmvercmp for the Red Hat family (`version.RPM`: epoch, version, release, `~`
-and `^`). The installed epoch is taken from the distribution's own versions of
+Version comparison uses dpkg ordering for Debian/Ubuntu (`version.Dpkg`),
+rpmvercmp for the Red Hat family and SUSE (`version.RPM`: epoch, version,
+release, `~` and `^`), and Alpine's `apk` ordering (`version.APK`) for Alpine
+Linux. The installed epoch is taken from the distribution's own versions of
 the package.
 
 **Per-advisory sources** (Debian DSA/DLA; RHSA/RLSA/ALSA) can list the same CVE
@@ -493,3 +517,10 @@ The NSE adapter does not do this: a port script cannot read other scripts'
 results. Run `bunyip nmap` on the `-oX` output of a scan that included
 `rdp-ntlm-info` or `smb-os-discovery` (both are in Nmap's `default` category,
 so `-sC` is enough).
+
+**Authenticated UBR patch-level queries.** When an authenticated check or banner
+exposes the exact 4-part Windows UBR patch level (e.g. `10.0.20348.2849`),
+`bunyip query --windows-build 10.0.20348.2849 --windows-kind server` evaluates
+NVD update ranges directly against the UBR, excluding already-patched CVEs and
+setting `patch_evaluated: true` on the returned assessments. Passing a 3-part
+build (`10.0.20348`) falls back to unauthenticated release exposure.

@@ -18,7 +18,7 @@ public data. NVD data is in the public domain, and the KEV catalogue is publishe
 - `known_exploited_vulnerabilities.json`: KEV catalogue `2026.10.04` trimmed to
   the three entries above (envelope unchanged except `count`).
 
-The updater tests (`updater/tests/conftest.py`) assemble these into feed files
+The Go builder tests in `internal/build` assemble these into feed files
 (`nvdcve-2.0-YYYY.json.gz` plus `.meta` with real sha256/size). Overlay test
-cases (an updated description, a later rejection) are derived in that test code
-at runtime; the stored records are never edited.
+cases (an updated description, a later rejection) are derived in test code at
+runtime; the stored records are never edited.

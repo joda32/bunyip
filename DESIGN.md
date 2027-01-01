@@ -1,5 +1,16 @@
 # Bunyip — Design Specification
 
+> **Historical note:** This document is the original architecture and MVP design
+> specification. The current implementation (v0.6.1 / schema v14) is **100% pure
+> Go** (the earlier Python updater prototype was retired and replaced by
+> `internal/build` inside the single `bunyip` binary) and includes additional
+> schema v14 tables and features (EPSS, Nuclei/GitHub-PoC metadata, CVEListV5
+> fallback, OSV package & CMS ecosystems, 7 Linux distributions, `endoflife.date`
+> EOL, `cve_triage`, Windows UBR queries, and version-unknown KEV watchlists).
+> See [`README.md`](README.md), [`docs/matching.md`](docs/matching.md), and
+> [`docs/wayfinder-integration.md`](docs/wayfinder-integration.md) for current
+> behavior.
+
 ## 1. Purpose
 
 Bunyip is a lightweight, offline vulnerability correlation engine intended for internal and restricted networks where Internet access is unavailable.
